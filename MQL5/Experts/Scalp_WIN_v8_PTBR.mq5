@@ -1,34 +1,39 @@
 //+------------------------------------------------------------------+
-//| Scalp_WIN_v7_PTBR.mq5                                            |
-//| v7.00 - motor de SCORE tick a tick (fluxo de agressao + velocidade|
-//|         + micro-tendencia M1/M5 + VWAP) e martingale de           |
-//|         RECUPERACAO (o lote seguinte cobre o prejuizo do ciclo).  |
+//| Scalp_WIN_v8_PTBR.mq5                                            |
+//| v8.00 - score de fluxo tick a tick + martingale 1-2-4-8 com alvo |
+//|         ajustado para fechar o ciclo no lucro + diario CSV de    |
+//|         cada operacao.                                           |
+//|                                                                  |
+//| Correcoes da v7:                                                 |
+//|  - operacoes abertas e fechadas entre dois ticks nao eram        |
+//|    contabilizadas: o martingale nao subia de nivel (bug critico) |
+//|  - lote nao conferia a margem livre                              |
+//|  - backtest em "OHLC de M1" gerava sinais falsos: agora o robo   |
+//|    detecta e bloqueia                                            |
 //|                                                                  |
 //| EXPERIMENTAL. Testar no Testador ("todos os ticks baseados em    |
-//| ticks reais") e em conta DEMO antes de usar em conta real.       |
-//| Nao ha garantia de resultado positivo. Martingale aumenta o      |
-//| risco: as travas de perda do ciclo e do dia NAO devem ser zeradas.|
+//| ticks reais") e em conta DEMO. Nao ha garantia de resultado.     |
 //+------------------------------------------------------------------+
-#property version     "7.00"
-#property description "Scalp WIN v7: score de fluxo tick a tick + micro-tendencia M1/M5 + VWAP"
-#property description "Martingale de recuperacao: o proximo lote e calculado para zerar o prejuizo do ciclo"
-#property description "Travas: perda maxima do ciclo, meta e perda maxima do dia"
+#property version     "8.00"
+#property description "Scalp WIN v8: score de fluxo tick a tick + micro-tendencia M1/M5 + VWAP"
+#property description "Martingale 1-2-4-8 com alvo ajustado para fechar o ciclo no lucro, com travas de risco"
+#property description "Diario CSV detalhado de cada operacao (pasta Common\\Files)"
 #include <Trade/Trade.mqh>
 
 //+------------------------------------------------------------------+
 enum ENUM_MODO_MG
 {
    MG_DESLIGADO=0,     // Desligado (lote fixo)
-   MG_RECUPERACAO=1,   // Recuperacao: proximo lote cobre o prejuizo do ciclo (+ lucro base)
-   MG_MULTIPLICADOR=2, // Classico: lote x multiplicador apos cada perda
-   MG_POSICAO=3        // Na posicao: adiciona contra e fecha a cesta no alvo em R$
+   MG_RECUPERACAO=1,   // Recuperacao: lote calculado para cobrir o prejuizo do ciclo
+   MG_DOBRO=2,         // Sequencia 1-2-4-8: dobra o lote apos perda e ajusta o alvo para fechar o ciclo no lucro
+   MG_POSICAO=3        // Dentro da operacao: adiciona 2, 4, 8 contra e fecha a cesta no lucro
 };
 
 input group "01 | VOLUME E CUSTOS"
-input double Lotes                    = 3;      // Contratos da entrada base
+input double Lotes                    = 1;      // Contratos da entrada base
 input ulong  NumeroMagico             = 77001;
 input double ValorPontoManual         = 0.0;    // R$ por ponto por contrato (0 = automatico; WIN = 0.20)
-input double CustoPorContratoReais    = 0.50;   // Custo ida+volta por contrato (R$)
+input double CustoPorContratoReais    = 0.50;   // Custo ida+volta por contrato (R$) - confira na nota de corretagem
 input bool   DescontarCustoEstimado   = true;   // true = a corretora NAO lanca o custo no historico do MT5
 
 input group "02 | ALVO, STOP E SAIDAS (em pontos)"
@@ -47,30 +52,38 @@ input double TrailingDistanciaPontos  = 15;
 input bool   SairPorScoreContra       = true;   // Sai antes do stop se o score virar forte contra
 input double ScoreSaida               = 40;     // Score contra (0-100) que forca a saida
 input int    SaidaMinSeg              = 3;      // Nao sai por score nos primeiros X seg
-input int    TempoMaximoSeg           = 120;    // Fecha a operacao apos X seg (0 = desliga)
+input int    TempoMaximoSeg           = 90;     // Fecha a operacao apos X seg (0 = desliga)
 
 input group "03 | MARTINGALE / AUMENTO DE POSICAO"
-input ENUM_MODO_MG ModoMartingale     = MG_RECUPERACAO;
-input int    MGNiveisMax              = 5;      // Perdas permitidas dentro de um ciclo (sequencia) / adicoes (posicao)
-input double MGMultiplicador          = 2.0;    // [Classico/Posicao] fator de multiplicacao do lote
+input ENUM_MODO_MG ModoMartingale     = MG_DOBRO;
+input int    MGNiveisMax              = 4;      // Niveis apos a entrada base (4 -> 1,2,4,8,16 contratos)
+input double MGMultiplicador          = 2.0;    // [Dobro/Posicao] fator do lote (2 = dobra)
 input double MGLoteMaximo             = 40;     // Teto de contratos em UMA ordem
 input double MGContratosMaxTotal      = 60;     // [Posicao] teto de contratos somados na cesta
 input double MGPerdaMaximaCicloReais  = 250;    // Prejuizo maximo aceito em um ciclo (OBRIGATORIO > 0)
-input bool   MGRecuperarComLucro      = true;   // [Recuperacao] alem de zerar o prejuizo, busca o lucro da entrada base
+input bool   MGRecuperarComLucro      = true;   // Alem de zerar o prejuizo, busca o lucro da entrada base
+input double MGPerdaMinimaNivelPct    = 50;     // Perda menor que X% do stop planejado nao sobe nivel (so vai para o alvo)
+input double MGAlvoMaxPontos          = 80;     // Teto do alvo ajustado de recuperacao (pts)
+input bool   MGSaidaAntecipadaNiveis  = false;  // Permite sair por score/tempo nas operacoes de martingale
 input int    MGPausaCicloPerdidoMin   = 3;      // Pausa apos um ciclo encerrado no prejuizo
 input int    MaximoCiclosPerdidosDia  = 2;      // Para o dia apos X ciclos perdidos (0 = desliga)
-input double MGDistanciaPontos        = 40;     // [Posicao] pts contra a ULTIMA entrada para adicionar
-input int    MGIntervaloSeg           = 5;      // [Posicao] intervalo minimo entre adicoes
+input double MGDistanciaPontos        = 30;     // [Posicao] pts contra a ULTIMA entrada para adicionar
+input int    MGIntervaloSeg           = 3;      // [Posicao] intervalo minimo entre adicoes
 input bool   MGExigirFluxoAFavor      = true;   // [Posicao] so adiciona quando a agressao parou de ir contra
 input double MGAlvoCestaReais         = 0;      // [Posicao] lucro liquido da cesta (0 = mesmo lucro da entrada base)
-input double MGStopFinalPontos        = 40;     // [Posicao] stop apos o ultimo nivel, contado da ultima entrada
+input double MGStopFinalPontos        = 30;     // [Posicao] stop apos o ultimo nivel, contado da ultima entrada
 
 input group "04 | MOTOR DE SINAL (SCORE -100 a +100)"
-input double ScoreEntrada             = 45;     // |score| minimo para entrar (menor = mais entradas)
+input double ScoreEntrada             = 40;     // |score| minimo para entrar (menor = mais entradas)
 input int    FluxoRapidoSeg           = 5;      // Janela curta de agressao (seg)
 input int    FluxoLentoSeg            = 20;     // Janela longa de agressao (seg)
-input double FluxoVolumeMinimo        = 40;     // Contratos agredidos minimos na janela longa
-input double FluxoDesequilibrioMin    = 0.15;   // Saldo minimo da agressao curta a favor (0.15 = 57,5% x 42,5%)
+input double FluxoVolumeMinimo        = 30;     // Contratos agredidos minimos na janela longa
+input double FluxoDesequilibrioMin    = 0.12;   // Saldo minimo da agressao curta a favor (0.12 = 56% x 44%)
+input bool   ExigirFluxoLentoAFavor   = true;   // A agressao de 20s tambem precisa estar a favor
+input bool   VetarAbsorcao            = true;   // Agressao forte SEM o preco andar = absorcao (provavel virada)
+input double AbsorcaoAgressaoMin      = 0.40;   // Saldo de agressao considerado forte para a absorcao
+input double RecuoPontos              = 0;      // Espera recuo de X pts apos o sinal para entrar melhor (0 = entra direto)
+input int    RecuoValidadeSeg         = 8;      // Validade do sinal aguardando recuo
 input int    VelocidadeSeg            = 10;     // Janela da velocidade do preco (seg)
 input double VelocidadeRefPontos      = 40;     // Deslocamento que vale nota maxima
 input int    EMARapidaM1              = 9;
@@ -106,7 +119,14 @@ input string Bloqueio1                = "";     // Ex.: "09:58-10:05" (vazio = d
 input string Bloqueio2                = "";
 input string Bloqueio3                = "";
 
-input group "07 | PAINEL"
+input group "07 | DIARIO DE OPERACOES"
+input bool   GravarDiario             = true;   // Grava cada operacao em CSV (Terminal\Common\Files)
+input string ArquivoDiario            = "SWV8_diario.csv";
+
+input group "08 | TESTADOR"
+input bool   BloquearSemTicksReais    = true;   // No Testador, nao opera se a modelagem nao for tick a tick
+
+input group "09 | PAINEL"
 input bool   ExibirPainel             = true;
 input int    PainelCanto              = 0;      // 0 sup.esq | 1 sup.dir | 2 inf.esq | 3 inf.dir
 input int    PainelDistanciaX         = 15;
@@ -118,7 +138,7 @@ input int    PainelFonte              = 9;
 //+------------------------------------------------------------------+
 CTrade trade;
 int hEmaR=INVALID_HANDLE, hEmaL=INVALID_HANDLE, hEma5=INVALID_HANDLE, hAtr=INVALID_HANDLE;
-string prefixoPainel="SWV7_";
+string prefixoPainel="SWV8_";
 
 int minInicio=0, minFimEntradas=0, minEncerramento=0;
 int bloqA[3], bloqB[3];
@@ -149,16 +169,28 @@ double compraRap=0, vendaRap=0, compraLen=0, vendaLen=0;
 datetime vwapBarra=0;
 double   vwapPV=0, vwapVol=0, vwapDia=0;
 
-// Cesta (operacao em andamento)
-bool     cestaAberta=false, inicioPreparado=false, finalizarPendente=false, saidaRecebida=false;
+// Sinal aguardando recuo
+int      pendDir=0;
+double   pendExtremo=0;
+datetime pendTempo=0;
+
+// Operacao em andamento
+bool     cestaAberta=false, opPreparada=false, finalizarPendente=false, saidaRecebida=false;
 datetime momentoFlat=0;
 double   realizadoInicioCesta=0;
-double   alvoPtsCesta=0, stopPtsCesta=0, slMelhor=0;
+double   alvoPtsCesta=0, stopPtsCesta=0, slMelhor=0, perdaPlanejadaCesta=0;
 int      nivelPosicao=0;
 bool     mgTravado=false;
 double   precoUltimaEntrada=0;
-double   loteCesta=0;
 datetime ultimaEntrada=0, ultimaAdicao=0, ultimaFalhaModif=0;
+
+// Dados da operacao para o diario
+int      opDir=0, opNivel=0;
+double   opLote=0, opPrecoEnt=0, opPrecoSaida=0, opMFE=0, opMAE=0;
+datetime opHoraEnt=0, opHoraSaida=0;
+double   opScore=0, opDRap=0, opDLen=0, opVel=0, opM1=0, opM5=0, opVW=0, opVol=0, opATR=0, opSpread=0;
+string   opMotivoRobo="", opMotivoDeal="";
+long     contadorOps=0;
 
 // Ciclo de martingale
 double cicloSaldo=0;
@@ -173,6 +205,11 @@ datetime pausaAte=0;
 int      opsDia=0, ganhosDia=0, perdasDia=0, ciclosPerdidosDia=0, ciclosRecuperadosDia=0;
 string   statusTexto="Iniciando", ultimaSaida="-", ultimoSinal="-";
 datetime ultimoDiag=0, ultimoPainelTester=0;
+
+// Verificacao da modelagem do testador
+bool     emTestador=false, modelagemChecada=false, modelagemRuim=false;
+int      ticksChecagem=0;
+datetime inicioChecagem=0;
 
 struct Cesta
 {
@@ -195,8 +232,10 @@ double TickSize()
    double v=SymbolInfoDouble(_Symbol,SYMBOL_TRADE_TICK_SIZE);
    return (v>0.0)?v:_Point;
 }
+double TickPts() { return TickSize()/_Point; }
 double ArredCima(const double x)  { double t=TickSize(); return NormalizeDouble(MathCeil(x/t-1e-9)*t,_Digits); }
 double ArredBaixo(const double x) { double t=TickSize(); return NormalizeDouble(MathFloor(x/t+1e-9)*t,_Digits); }
+double PtsCima(const double pts)  { double t=TickPts(); return (t>0)?MathCeil(pts/t-1e-9)*t:pts; }
 double NormalizeVolume(double v)
 {
    double mn=SymbolInfoDouble(_Symbol,SYMBOL_VOLUME_MIN);
@@ -256,6 +295,20 @@ datetime InicioDoDia()
    d.hour=0; d.min=0; d.sec=0;
    return StructToTime(d);
 }
+// Numero com virgula decimal (abre direto no Excel em portugues)
+string N(const double x,const int dig)
+{
+   string s=DoubleToString(x,dig);
+   StringReplace(s,".",",");
+   return s;
+}
+string NomeModoMG()
+{
+   if(ModoMartingale==MG_RECUPERACAO) return "recuperacao";
+   if(ModoMartingale==MG_DOBRO)       return "dobro";
+   if(ModoMartingale==MG_POSICAO)     return "posicao";
+   return "desligado";
+}
 
 //+------------------------------------------------------------------+
 //| Posicoes e historico                                              |
@@ -289,7 +342,7 @@ bool LerCesta(Cesta &c)
 void FecharTudo(const string motivo)
 {
    ultimaSaida=motivo+" ("+TimeToString(TimeCurrent(),TIME_SECONDS)+")";
-   Print("Fechando: ",motivo);
+   if(opMotivoRobo=="") opMotivoRobo=motivo;
    for(int i=PositionsTotal()-1;i>=0;--i)
    {
       ulong tk=PositionGetTicket(i);
@@ -348,10 +401,10 @@ double FlutuanteLiquido(const Cesta &c)
 //+------------------------------------------------------------------+
 //| Persistencia do ciclo (sobrevive a reinicio do terminal)          |
 //+------------------------------------------------------------------+
-string GV(const string s) { return "SWV7_"+IntegerToString((long)NumeroMagico)+"_"+_Symbol+"_"+s; }
+string GV(const string s) { return "SWV8_"+IntegerToString((long)NumeroMagico)+"_"+_Symbol+"_"+s; }
 void SalvarEstado()
 {
-   if(MQLInfoInteger(MQL_TESTER)) return;
+   if(emTestador) return;
    GlobalVariableSet(GV("dia"),diaAtual);
    GlobalVariableSet(GV("saldo"),cicloSaldo);
    GlobalVariableSet(GV("nivel"),cicloNivel);
@@ -359,7 +412,7 @@ void SalvarEstado()
 }
 void CarregarEstado()
 {
-   if(MQLInfoInteger(MQL_TESTER)) return;
+   if(emTestador) return;
    if(!GlobalVariableCheck(GV("dia"))) return;
    if((int)GlobalVariableGet(GV("dia"))!=diaAtual) return;
    cicloSaldo=GlobalVariableGet(GV("saldo"));
@@ -378,7 +431,6 @@ int JanelaMaxSeg()
    if(VelocidadeSeg>j) j=VelocidadeSeg;
    return j+5;
 }
-
 void FbAdd(const long t,const double c,const double v,const double p)
 {
    int cap=ArraySize(fbT);
@@ -478,6 +530,32 @@ void ColetarTicks(const MqlTick &atual)
 }
 
 //+------------------------------------------------------------------+
+//| Testador: detecta modelagem inadequada (OHLC de M1 / pontos de    |
+//| controle). Nessas modelagens o fluxo e a velocidade sao falsos e  |
+//| o robo entra sempre no topo/fundo do candle.                      |
+//+------------------------------------------------------------------+
+void ChecarModelagem()
+{
+   if(!emTestador || modelagemChecada) return;
+   datetime agora=TimeCurrent();
+   int m=MinutoDoDia(agora);
+   if(m<minInicio || m>=minFimEntradas) return;
+   if(inicioChecagem==0) inicioChecagem=agora;
+   ticksChecagem++;
+   if(ticksChecagem<120) return;
+   long seg=(long)(agora-inicioChecagem);
+   modelagemChecada=true;
+   // ticks reais do WIN: centenas por minuto. OHLC de M1: 4 por minuto.
+   if(seg>120 && ticksChecagem/(seg/60.0)<20.0)
+   {
+      modelagemRuim=true;
+      Print("ERRO DE MODELAGEM: ",ticksChecagem," ticks em ",seg," s (",DoubleToString(ticksChecagem/(seg/60.0),1),
+            " por minuto). Este robo le o fluxo tick a tick. Use 'Todos os ticks baseados em ticks reais'.");
+   }
+   else Print("Modelagem do testador ok: ",DoubleToString(ticksChecagem/MathMax(seg/60.0,0.01),0)," ticks por minuto.");
+}
+
+//+------------------------------------------------------------------+
 //| VWAP do dia (M1 fechados + candle corrente)                       |
 //+------------------------------------------------------------------+
 void AtualizarVWAP()
@@ -539,9 +617,7 @@ void Analisar(const MqlTick &tick)
       !LerBuffer(hEma5,0,0,e50) || !LerBuffer(hEma5,0,1,e51) || !LerBuffer(hAtr,0,1,atr)) return;
    atrPts=atr/_Point;
    emaLentaAtual=el0;
-   // Micro-tendencia M1: alinhamento das medias, inclinacao e preco x media rapida (candle em formacao)
    cM1=(Sgn(er0-el0)+Sgn(er0-er1)+Sgn(mid-er0))/3.0;
-   // Contexto M5: preco x media e inclinacao da media
    cM5=(Sgn(mid-e50)+Sgn(e50-e51))/2.0;
    cVW=(vwapDia>0 && VWAPRefPontos>0)?Clamp((mid-vwapDia)/_Point/VWAPRefPontos,-1,1):0.0;
 
@@ -569,6 +645,9 @@ int SinalEntrada(const MqlTick &tick,string &motivo)
    if(MathAbs(scoreAtual)<ScoreEntrada) { motivo="Lendo mercado: score "+DoubleToString(scoreAtual,0); return 0; }
    int dir=(scoreAtual>0)?1:-1;
    if(cDRap*dir<FluxoDesequilibrioMin) { motivo="Score "+DoubleToString(scoreAtual,0)+", aguardando agressao confirmar"; return 0; }
+   if(ExigirFluxoLentoAFavor && cDLen*dir<=0) { motivo="Agressao de "+IntegerToString(FluxoLentoSeg)+"s ainda contra"; return 0; }
+   if(VetarAbsorcao && cDRap*dir>=AbsorcaoAgressaoMin && cVel*dir<=0)
+   { motivo="Absorcao: agressao forte sem o preco andar"; return 0; }
    double mid=(tick.bid+tick.ask)/2.0;
    if(EsticadoATRMult>0 && atrPts>0 && dir*(mid-emaLentaAtual)/_Point>EsticadoATRMult*atrPts)
    { motivo="Preco esticado, nao persegue"; return 0; }
@@ -593,10 +672,9 @@ void CalcAlvoStop(double &alvo,double &stop)
       alvo=Clamp(atrPts*AlvoATRMult,AlvoMinPontos,AlvoMaxPontos);
       stop=Clamp(atrPts*StopATRMult,StopMinPontos,StopMaxPontos);
    }
-   double tp=TickSize()/_Point;
-   if(tp>0) { alvo=MathCeil(alvo/tp-1e-9)*tp; stop=MathCeil(stop/tp-1e-9)*tp; }
+   alvo=PtsCima(alvo); stop=PtsCima(stop);
 }
-bool MGSequencia() { return (ModoMartingale==MG_RECUPERACAO || ModoMartingale==MG_MULTIPLICADOR); }
+bool MGSequencia() { return (ModoMartingale==MG_RECUPERACAO || ModoMartingale==MG_DOBRO); }
 double Deficit()   { return MathMax(0.0,-cicloSaldo); }
 // Quanto ainda se pode perder sem estourar o ciclo nem o dia
 double FolgaRisco()
@@ -606,22 +684,33 @@ double FolgaRisco()
    if(ModoMartingale!=MG_DESLIGADO && MGPerdaMaximaCicloReais>0) f=MathMin(f,MGPerdaMaximaCicloReais-Deficit());
    return f;
 }
-double LoteDesejado(const double alvo,const double stop)
+double LoteDesejado(const double alvo)
 {
    double vpp=VPP();
    double v=Lotes;
-   if(ModoMartingale==MG_MULTIPLICADOR && cicloNivel>0)
+   if(ModoMartingale==MG_DOBRO && cicloNivel>0)
       v=Lotes*MathPow(MGMultiplicador,cicloNivel);
    if(ModoMartingale==MG_RECUPERACAO && Deficit()>0.01)
    {
-      // Lote que, batendo o alvo, devolve TODO o prejuizo do ciclo (+ o lucro base)
       double ganhoCt=alvo*vpp-CustoCt();
       if(ganhoCt<=0) return 0;
       double metaR=Deficit()+(MGRecuperarComLucro?Lotes*ganhoCt:0.0);
       v=MathMax(Lotes,MathCeil(metaR/ganhoCt-1e-9));
    }
    if(ModoMartingale!=MG_DESLIGADO) v=MathMin(v,MGLoteMaximo);
-   return v;
+   return NormalizeVolume(v);
+}
+// Alvo (pts) que, com este lote, devolve o prejuizo do ciclo + o lucro base, ja descontado o custo
+double AlvoRecuperacao(const double alvoBase,const double vol)
+{
+   if(!MGSequencia() || Deficit()<=0.01 || vol<=0) return alvoBase;
+   double vpp=VPP();
+   if(vpp<=0) return alvoBase;
+   double lucroBase=MGRecuperarComLucro?Lotes*(alvoBase*vpp-CustoCt()):0.0;
+   double pts=PtsCima((Deficit()+lucroBase+CustoCt()*vol)/(vol*vpp));
+   if(pts<2*TickPts()) pts=2*TickPts();
+   if(MGAlvoMaxPontos>0 && pts>MGAlvoMaxPontos) pts=PtsCima(MGAlvoMaxPontos);
+   return pts;
 }
 double LoteLimitadoRisco(double v,const double stop)
 {
@@ -633,54 +722,105 @@ double LoteLimitadoRisco(double v,const double stop)
    }
    return NormalizeVolume(v);
 }
+// Limita o lote a margem livre (evita ordens recusadas como no backtest)
+double LoteLimitadoMargem(double v,const int dir,const double preco)
+{
+   double m=0;
+   if(!OrderCalcMargin((dir>0)?ORDER_TYPE_BUY:ORDER_TYPE_SELL,_Symbol,1.0,preco,m) || m<=0) return v;
+   double livre=AccountInfoDouble(ACCOUNT_MARGIN_FREE)*0.95;
+   double vmax=MathFloor(livre/m+1e-9);
+   if(v>vmax) v=vmax;
+   return NormalizeVolume(v);
+}
 void Pausar(const int minutos)
 {
    if(minutos<=0) return;
    datetime ate=TimeCurrent()+minutos*60;
    if(ate>pausaAte) pausaAte=ate;
 }
-void SalvarEZerarCiclo()
-{
-   cicloSaldo=0; cicloNivel=0;
-   SalvarEstado();
-}
 void AbandonarCiclo(const string motivo)
 {
    ciclosPerdidosDia++;
-   Print("Ciclo de martingale encerrado no prejuizo (R$ ",DoubleToString(cicloSaldo,2),"): ",motivo);
-   SalvarEZerarCiclo();
+   Print("CICLO PERDIDO (R$ ",DoubleToString(cicloSaldo,2),", nivel ",cicloNivel,"): ",motivo);
+   cicloSaldo=0; cicloNivel=0;
+   SalvarEstado();
    Pausar(MGPausaCicloPerdidoMin);
+}
+
+//+------------------------------------------------------------------+
+//| Diario de operacoes                                               |
+//+------------------------------------------------------------------+
+void GravarLinhaDiario(const double r,const string motivo,const double ptsRes,const long dur)
+{
+   if(!GravarDiario) return;
+   int h=FileOpen(ArquivoDiario,FILE_READ|FILE_WRITE|FILE_CSV|FILE_ANSI|FILE_COMMON|FILE_SHARE_READ,';');
+   if(h==INVALID_HANDLE) { Print("Nao foi possivel abrir o diario ",ArquivoDiario,": ",GetLastError()); return; }
+   if(FileSize(h)==0)
+      FileWrite(h,"op","data","hora_entrada","hora_saida","duracao_s","direcao","contratos","modo_mg","nivel",
+                "preco_entrada","preco_saida","alvo_pts","stop_pts","resultado_pts","resultado_rs","motivo_saida",
+                "mfe_pts","mae_pts","score","agressao_5s_pct","agressao_20s_pct","velocidade_pct","m1_pct","m5_pct","vwap_pct",
+                "volume_20s","atr_pts","spread_pts","ciclo_rs_apos","nivel_ciclo_apos","dia_rs_apos");
+   FileSeek(h,0,SEEK_END);
+   FileWrite(h,IntegerToString(contadorOps),TimeToString(opHoraEnt,TIME_DATE),TimeToString(opHoraEnt,TIME_SECONDS),
+             TimeToString(opHoraSaida,TIME_SECONDS),IntegerToString(dur),(opDir>0)?"COMPRA":"VENDA",N(opLote,0),NomeModoMG(),
+             IntegerToString(opNivel),N(opPrecoEnt,_Digits),N(opPrecoSaida,_Digits),N(alvoPtsCesta,0),N(stopPtsCesta,0),
+             N(ptsRes,0),N(r,2),motivo,N(opMFE,0),N(opMAE,0),N(opScore,0),N(opDRap*100,0),N(opDLen*100,0),N(opVel*100,0),
+             N(opM1*100,0),N(opM5*100,0),N(opVW*100,0),N(opVol,0),N(opATR,0),N(opSpread,0),
+             N(cicloSaldo,2),IntegerToString(cicloNivel),N(RealizedTodayCalc(),2));
+   FileClose(h);
+}
+string MotivoSaidaFinal(const double ptsRes)
+{
+   if(opMotivoRobo!="") return opMotivoRobo;
+   if(opMotivoDeal!="") return opMotivoDeal;
+   if(ptsRes>=alvoPtsCesta-TickPts()) return "alvo";
+   if(ptsRes<=-stopPtsCesta+TickPts()) return "stop";
+   return "servidor";
 }
 void FinalizarCesta(const double r)
 {
    opsDia++;
+   contadorOps++;
    if(r>0.005) ganhosDia++; else if(r<-0.005) perdasDia++;
+   if(opHoraSaida==0) opHoraSaida=TimeCurrent();
+   if(opPrecoSaida<=0) opPrecoSaida=(opDir>0)?SymbolInfoDouble(_Symbol,SYMBOL_BID):SymbolInfoDouble(_Symbol,SYMBOL_ASK);
+   double ptsRes=(opPrecoEnt>0)?opDir*(opPrecoSaida-opPrecoEnt)/_Point:0.0;
+   string motivo=MotivoSaidaFinal(ptsRes);
+   long dur=(long)(opHoraSaida-opHoraEnt);
+
+   string evento="";
    if(MGSequencia())
    {
       cicloSaldo+=r;
-      if(r<-0.005) cicloNivel++;
-      if(ModoMartingale==MG_MULTIPLICADOR && r>0.005 && cicloSaldo<0)
-      {
-         // classico: volta ao lote base apos um ganho mesmo sem recuperar tudo
-         Print("Martingale classico: ganho sem recuperar todo o ciclo (R$ ",DoubleToString(cicloSaldo,2),"), volta ao lote base");
-         cicloSaldo=0; cicloNivel=0;
-      }
+      bool perdaRelevante=(r<0 && -r>=perdaPlanejadaCesta*MGPerdaMinimaNivelPct/100.0);
+      if(perdaRelevante) cicloNivel++;
       if(cicloSaldo>=-0.005)
       {
-         if(cicloNivel>0) ciclosRecuperadosDia++;
+         if(cicloNivel>0 || opNivel>0) { ciclosRecuperadosDia++; evento=" | CICLO RECUPERADO"; }
          cicloSaldo=0; cicloNivel=0;
       }
-      else if(cicloNivel>MGNiveisMax) AbandonarCiclo("niveis esgotados");
+      else if(cicloNivel>MGNiveisMax) { evento=" | niveis esgotados"; AbandonarCiclo("niveis esgotados"); }
       SalvarEstado();
    }
-   else if(ModoMartingale==MG_POSICAO && r<-0.005 && nivelPosicao>0)
+   else if(ModoMartingale==MG_POSICAO && nivelPosicao>0)
    {
-      ciclosPerdidosDia++;
-      Pausar(MGPausaCicloPerdidoMin);
+      if(r<-0.005)
+      {
+         ciclosPerdidosDia++;
+         evento=" | CESTA MARTINGALE PERDIDA";
+         Pausar(MGPausaCicloPerdidoMin);
+      }
+      else { ciclosRecuperadosDia++; evento=" | CESTA MARTINGALE RECUPERADA"; }
    }
-   Print("Operacao encerrada: R$ ",DoubleToString(r,2),
-         " | ciclo R$ ",DoubleToString(cicloSaldo,2)," nivel ",cicloNivel,
-         " | dia R$ ",DoubleToString(RealizedTodayCalc(),2));
+   double dia=RealizedTodayCalc();
+   Print("OP #",contadorOps," ",(opDir>0)?"COMPRA ":"VENDA ",DoubleToString(opLote,0),"ct nivel ",opNivel,
+         " | ",dur,"s | ",DoubleToString(ptsRes,0)," pts | R$ ",DoubleToString(r,2)," | ",motivo,
+         " | MFE ",DoubleToString(opMFE,0)," MAE ",DoubleToString(opMAE,0),
+         " | entrada: score ",DoubleToString(opScore,0)," agr5s ",DoubleToString(opDRap*100,0)," agr20s ",DoubleToString(opDLen*100,0),
+         " vel ",DoubleToString(opVel*100,0),
+         " | ciclo R$ ",DoubleToString(cicloSaldo,2)," nivel ",cicloNivel," | dia R$ ",DoubleToString(dia,2),evento);
+   GravarLinhaDiario(r,motivo,ptsRes,dur);
+   opPreparada=false;
 }
 
 //+------------------------------------------------------------------+
@@ -731,15 +871,15 @@ double DistStopPosicao(const int nivel)
    if(mgTravado || restantes<0) restantes=0;
    return restantes*MGDistanciaPontos+MGStopFinalPontos;
 }
-double LucroBaseReais() { return Lotes*(alvoPtsCesta*VPP()-CustoCt()); }
+double LucroBaseReais(const double alvoBase) { return Lotes*(alvoBase*VPP()-CustoCt()); }
 double AlvoPtsPosicao(const double volume)
 {
    double vpp=VPP();
    if(vpp<=0 || volume<=0) return alvoPtsCesta;
-   double alvoR=(MGAlvoCestaReais>0)?MGAlvoCestaReais:LucroBaseReais();
-   double pts=(alvoR+CustoCt()*volume)/(vpp*volume);
-   double tp=TickSize()/_Point;
-   return MathCeil(pts/tp-1e-9)*tp;
+   double alvoR=(MGAlvoCestaReais>0)?MGAlvoCestaReais:LucroBaseReais(AlvoPontos);
+   double pts=PtsCima((alvoR+CustoCt()*volume)/(vpp*volume));
+   if(pts<2*TickPts()) pts=2*TickPts();
+   return pts;
 }
 
 //+------------------------------------------------------------------+
@@ -772,11 +912,10 @@ void Gerenciar(const Cesta &c,const MqlTick &tick)
    {
       tp=(d>0)?ArredCima(c.precoMedio+alvoPtsCesta*_Point):ArredBaixo(c.precoMedio-alvoPtsCesta*_Point);
       sl=(d>0)?ArredBaixo(c.precoMedio-stopPtsCesta*_Point):ArredCima(c.precoMedio+stopPtsCesta*_Point);
-      // break-even (cobre o custo) e trailing
       double vpp=VPP();
       if(BreakEvenPontos>0 && favorPts>=BreakEvenPontos && vpp>0)
       {
-         double custoPts=CustoCt()/vpp+TickSize()/_Point;
+         double custoPts=CustoCt()/vpp+TickPts();
          double be=(d>0)?ArredCima(c.precoMedio+custoPts*_Point):ArredBaixo(c.precoMedio-custoPts*_Point);
          if(slMelhor==0 || (d>0 && be>slMelhor) || (d<0 && be<slMelhor)) slMelhor=be;
       }
@@ -791,8 +930,12 @@ void Gerenciar(const Cesta &c,const MqlTick &tick)
    if((d>0 && px<=sl) || (d<0 && px>=sl)) { FecharTudo("stop"); return; }
    AplicarSLTP(c,sl,tp,tick);
 
-   // 3) saidas inteligentes (no modo posicao, so quando ja esta no lucro: no prejuizo quem decide e o martingale)
-   bool podeSairCedo=!(emAumento && flutLiq<0);
+   // 3) saidas antecipadas
+   //    - modo posicao: so com lucro (no prejuizo quem decide e o martingale)
+   //    - modos de sequencia: nos niveis de martingale a operacao vai ate o alvo ajustado ou o stop
+   bool podeSairCedo=true;
+   if(emAumento && flutLiq<0) podeSairCedo=false;
+   if(MGSequencia() && opNivel>0 && !MGSaidaAntecipadaNiveis) podeSairCedo=false;
    if(SairPorScoreContra && podeSairCedo && leituraOk && idade>=SaidaMinSeg && scoreAtual*d<=-ScoreSaida)
    { FecharTudo("score virou contra ("+DoubleToString(scoreAtual,0)+")"); return; }
    if(TempoMaximoSeg>0 && podeSairCedo && idade>=TempoMaximoSeg)
@@ -800,19 +943,18 @@ void Gerenciar(const Cesta &c,const MqlTick &tick)
 
    statusTexto=((d>0)?"COMPRADO ":"VENDIDO ")+DoubleToString(c.volume,0)+" ct | "+DoubleToString(favorPts,0)+" pts | R$ "+DoubleToString(flutLiq,2);
 
-   // 4) martingale na posicao: adiciona contra
+   // 4) martingale dentro da operacao: adiciona contra (1 -> +2 -> +4 -> +8)
    if(!emAumento || mgTravado || nivelPosicao>=MGNiveisMax) return;
    double contra=(d>0)?(precoUltimaEntrada-tick.ask)/_Point:(tick.bid-precoUltimaEntrada)/_Point;
    if(precoUltimaEntrada<=0 || contra<MGDistanciaPontos) return;
    if(agora-ultimaAdicao<MGIntervaloSeg) return;
    if(MGExigirFluxoAFavor && cDRap*d<0) { statusTexto="Martingale: aguardando agressao parar de ir contra"; return; }
+   double preco=(d>0)?tick.ask:tick.bid;
    double vm=Lotes*MathPow(MGMultiplicador,nivelPosicao+1);
    vm=MathMin(vm,MGLoteMaximo);
    vm=MathMin(vm,MGContratosMaxTotal-c.volume);
-   vm=NormalizeVolume(vm);
-   if(vm<=0) { mgTravado=true; Print("Martingale posicao: teto de contratos atingido"); return; }
-   // projeta a perda se, apos esta adicao, o stop for atingido
-   double preco=(d>0)?tick.ask:tick.bid;
+   vm=LoteLimitadoMargem(NormalizeVolume(vm),d,preco);
+   if(vm<=0) { mgTravado=true; Print("Martingale posicao travado: sem contratos/margem para o proximo nivel"); return; }
    double nv=c.volume+vm;
    double novoMedio=(c.precoMedio*c.volume+preco*vm)/nv;
    double slProj=preco-d*DistStopPosicao(nivelPosicao+1)*_Point;
@@ -827,13 +969,16 @@ void Gerenciar(const Cesta &c,const MqlTick &tick)
    double ptsAlvoNovo=AlvoPtsPosicao(nv);
    double tpN=(d>0)?ArredCima(novoMedio+ptsAlvoNovo*_Point):ArredBaixo(novoMedio-ptsAlvoNovo*_Point);
    double slN=(d>0)?ArredBaixo(slProj):ArredCima(slProj);
-   if(EnviarMercado(d,vm,slN,tpN,(d>0)?"SWV7_MG_C":"SWV7_MG_V"))
+   if(EnviarMercado(d,vm,slN,tpN,(d>0)?"SWV8_MG_C":"SWV8_MG_V"))
    {
       nivelPosicao++;
+      opNivel=nivelPosicao;
+      opLote=nv;
       precoUltimaEntrada=(trade.ResultPrice()>0)?trade.ResultPrice():preco;
       ultimaAdicao=agora;
       Print("Martingale posicao nivel ",nivelPosicao,": +",DoubleToString(vm,0)," ct a ",DoubleToString(precoUltimaEntrada,_Digits),
-            " | total ",DoubleToString(nv,0)," ct | novo alvo ",DoubleToString(ptsAlvoNovo,0)," pts do medio");
+            " | total ",DoubleToString(nv,0)," ct | medio ",DoubleToString(novoMedio,_Digits),
+            " | alvo ",DoubleToString(ptsAlvoNovo,0)," pts do medio | ",ResumoLeitura());
    }
 }
 
@@ -843,7 +988,8 @@ void Gerenciar(const Cesta &c,const MqlTick &tick)
 void Parar(const string motivo)
 {
    paradoDia=true; motivoParada=motivo;
-   Print("Robo parado ate o proximo dia: ",motivo);
+   Print("Robo parado ate o proximo dia: ",motivo," | operacoes ",opsDia," ganhos ",ganhosDia," perdas ",perdasDia,
+         " | ciclos recuperados ",ciclosRecuperadosDia," perdidos ",ciclosPerdidosDia);
 }
 void VerificarNovoDia()
 {
@@ -853,7 +999,7 @@ void VerificarNovoDia()
    diaAtual=chave;
    paradoDia=false; motivoParada=""; picoDia=0; pausaAte=0;
    opsDia=0; ganhosDia=0; perdasDia=0; ciclosPerdidosDia=0; ciclosRecuperadosDia=0;
-   cicloSaldo=0; cicloNivel=0;
+   cicloSaldo=0; cicloNivel=0; pendDir=0;
    ultimaSaida="-";
    cacheRealSeg=0;
 }
@@ -882,7 +1028,7 @@ void Rotulo(const string id,const string texto,const int y,const color cor,const
 void DesenharPainel()
 {
    if(!ExibirPainel) return;
-   if(MQLInfoInteger(MQL_TESTER) && !MQLInfoInteger(MQL_VISUAL_MODE)) return;
+   if(emTestador && !MQLInfoInteger(MQL_VISUAL_MODE)) return;
    string fundo=prefixoPainel+"FUNDO";
    if(ObjectFind(0,fundo)<0)
    {
@@ -890,7 +1036,7 @@ void DesenharPainel()
       ObjectSetInteger(0,fundo,OBJPROP_CORNER,(ENUM_BASE_CORNER)PainelCanto);
       ObjectSetInteger(0,fundo,OBJPROP_XDISTANCE,PainelDistanciaX);
       ObjectSetInteger(0,fundo,OBJPROP_YDISTANCE,PainelDistanciaY);
-      ObjectSetInteger(0,fundo,OBJPROP_XSIZE,430);
+      ObjectSetInteger(0,fundo,OBJPROP_XSIZE,450);
       ObjectSetInteger(0,fundo,OBJPROP_YSIZE,330);
       ObjectSetInteger(0,fundo,OBJPROP_BGCOLOR,C'20,24,32');
       ObjectSetInteger(0,fundo,OBJPROP_COLOR,C'60,70,90');
@@ -905,7 +1051,8 @@ void DesenharPainel()
    double acerto=(opsDia>0)?100.0*ganhosDia/opsDia:0.0;
 
    string estado; color cor=clrLimeGreen;
-   if(paradoDia) { estado="PARADO: "+motivoParada; cor=clrTomato; }
+   if(modelagemRuim) { estado="MODELAGEM DO TESTADOR INADEQUADA (use ticks reais)"; cor=clrTomato; }
+   else if(paradoDia) { estado="PARADO: "+motivoParada; cor=clrTomato; }
    else if(TimeCurrent()<pausaAte) { estado="PAUSA ate "+TimeToString(pausaAte,TIME_MINUTES); cor=clrOrange; }
    else estado=statusTexto;
 
@@ -914,11 +1061,11 @@ void DesenharPainel()
    double pl=(volJanela>0)?100.0*compraLen/volJanela:50.0;
 
    double alvo,stop; CalcAlvoStop(alvo,stop);
-   double stopRisco=(ModoMartingale==MG_POSICAO)?(MGNiveisMax*MGDistanciaPontos+MGStopFinalPontos):stop;
-   double prox=LoteLimitadoRisco(LoteDesejado(alvo,stop),stopRisco);
+   double prox=LoteDesejado(alvo);
+   double alvoProx=AlvoRecuperacao(alvo,prox);
 
    int y=8;
-   Rotulo("T","SCALP WIN v7 | FLUXO + RECUPERACAO",y,clrWhite,PainelFonte+2); y+=24;
+   Rotulo("T","SCALP WIN v8 | FLUXO + MARTINGALE "+NomeModoMG(),y,clrWhite,PainelFonte+2); y+=24;
    Rotulo("S","Status: "+estado,y,cor); y+=20;
    Rotulo("SC","Score: "+DoubleToString(scoreAtual,0)+"  ("+lado+", gatilho "+DoubleToString(ScoreEntrada,0)+")",y,
           scoreAtual>0?clrDeepSkyBlue:(scoreAtual<0?clrTomato:clrSilver),PainelFonte+1); y+=20;
@@ -934,14 +1081,14 @@ void DesenharPainel()
           "  | Perda max R$ "+DoubleToString(PerdaMaximaDiaReais,0)),y,clrGold); y+=18;
    Rotulo("OP","Operacoes: "+IntegerToString(opsDia)+"  Ganhos: "+IntegerToString(ganhosDia)+"  Perdas: "+IntegerToString(perdasDia)+
           "  Acerto: "+DoubleToString(acerto,1)+"%",y,clrWhite); y+=18;
-   Rotulo("AS","Alvo "+DoubleToString(alvo,0)+" pts | Stop "+DoubleToString(stop,0)+" pts | Proximo lote: "+DoubleToString(prox,0)+" ct",y,clrWhite); y+=20;
+   Rotulo("AS","Proxima: "+DoubleToString(prox,0)+" ct | alvo "+DoubleToString(alvoProx,0)+" pts | stop "+DoubleToString(stop,0)+" pts",y,clrWhite); y+=20;
    string mg="Martingale: desligado";
    if(MGSequencia())
       mg="Ciclo: R$ "+DoubleToString(cicloSaldo,2)+" | nivel "+IntegerToString(cicloNivel)+"/"+IntegerToString(MGNiveisMax)+
          " | recuperados "+IntegerToString(ciclosRecuperadosDia)+" | perdidos "+IntegerToString(ciclosPerdidosDia);
    else if(ModoMartingale==MG_POSICAO)
       mg="Martingale posicao: nivel "+IntegerToString(c.qtd>0?nivelPosicao:0)+"/"+IntegerToString(MGNiveisMax)+(mgTravado?" (travado)":"")+
-         " | ciclos perdidos "+IntegerToString(ciclosPerdidosDia);
+         " | recuperadas "+IntegerToString(ciclosRecuperadosDia)+" | perdidas "+IntegerToString(ciclosPerdidosDia);
    Rotulo("MG",mg,y,clrOrange); y+=18;
    Rotulo("US","Ultima saida: "+ultimaSaida,y,clrSilver); y+=18;
    Rotulo("SI","Ultimo sinal: "+ultimoSinal,y,clrGray,PainelFonte-1);
@@ -953,11 +1100,13 @@ void DesenharPainel()
 //+------------------------------------------------------------------+
 int OnInit()
 {
+   emTestador=(MQLInfoInteger(MQL_TESTER)!=0);
    if(Lotes<=0 || AlvoPontos<=0 || StopPontos<=0 || ScoreEntrada<=0 || ScoreEntrada>100 ||
       FluxoRapidoSeg<1 || FluxoLentoSeg<FluxoRapidoSeg || VelocidadeSeg<1 ||
       EMARapidaM1<1 || EMALentaM1<=EMARapidaM1 || EMAM5<2 || PeriodoATR<2 ||
       AlvoMinPontos<=0 || AlvoMaxPontos<AlvoMinPontos || StopMinPontos<=0 || StopMaxPontos<StopMinPontos ||
-      DevolucaoMaximaPercent<=0 || DevolucaoMaximaPercent>100 || IntervaloEntradasSeg<0)
+      DevolucaoMaximaPercent<=0 || DevolucaoMaximaPercent>100 || IntervaloEntradasSeg<0 || RecuoPontos<0 ||
+      MGPerdaMinimaNivelPct<0 || MGPerdaMinimaNivelPct>100)
    {
       Print("Parametros invalidos.");
       return INIT_PARAMETERS_INCORRECT;
@@ -1009,15 +1158,16 @@ int OnInit()
    ENUM_ACCOUNT_MARGIN_MODE mm=(ENUM_ACCOUNT_MARGIN_MODE)AccountInfoInteger(ACCOUNT_MARGIN_MODE);
    double alvo,stop; CalcAlvoStop(alvo,stop);
    double vpp=VPP();
-   Print("=== Scalp WIN v7 | Conta ",(mm==ACCOUNT_MARGIN_MODE_RETAIL_HEDGING?"HEDGE":"NETTING"),
+   Print("=== Scalp WIN v8 | Conta ",(mm==ACCOUNT_MARGIN_MODE_RETAIL_HEDGING?"HEDGE":"NETTING"),
          " | R$/ponto/contrato=",DoubleToString(vpp,4),
          " | Lotes=",DoubleToString(Lotes,0)," | alvo ",DoubleToString(alvo,0)," pts (R$ ",DoubleToString(Lotes*(alvo*vpp-CustoCt()),2)," liq.)",
          " | stop ",DoubleToString(stop,0)," pts (R$ ",DoubleToString(Lotes*(stop*vpp+CustoCt()),2),")",
-         " | martingale ",EnumToString(ModoMartingale),
+         " | martingale ",NomeModoMG(),
          " | meta +",DoubleToString(MetaDiariaReais,0)," / perda -",DoubleToString(PerdaMaximaDiaReais,0)," ===");
    if(vpp<=0) Print("ATENCAO: valor do ponto indisponivel. Preencha ValorPontoManual (WIN = 0.20).");
+   if(GravarDiario) Print("Diario de operacoes: <Terminal>\\Common\\Files\\",ArquivoDiario);
 
-   if(ExibirPainel && !MQLInfoInteger(MQL_TESTER)) EventSetTimer(1);
+   if(ExibirPainel && !emTestador) EventSetTimer(1);
    DesenharPainel();
    return INIT_SUCCEEDED;
 }
@@ -1041,7 +1191,19 @@ void OnTradeTransaction(const MqlTradeTransaction &trans,const MqlTradeRequest &
    if((ulong)HistoryDealGetInteger(trans.deal,DEAL_MAGIC)!=NumeroMagico) return;
    cacheRealSeg=0;   // forca recalculo do realizado
    ENUM_DEAL_ENTRY e=(ENUM_DEAL_ENTRY)HistoryDealGetInteger(trans.deal,DEAL_ENTRY);
-   if(e!=DEAL_ENTRY_IN) saidaRecebida=true;
+   double preco=HistoryDealGetDouble(trans.deal,DEAL_PRICE);
+   if(e==DEAL_ENTRY_IN)
+   {
+      if(opPrecoEnt<=0) opPrecoEnt=preco;
+      return;
+   }
+   saidaRecebida=true;
+   opPrecoSaida=preco;
+   opHoraSaida=(datetime)HistoryDealGetInteger(trans.deal,DEAL_TIME);
+   ENUM_DEAL_REASON rs=(ENUM_DEAL_REASON)HistoryDealGetInteger(trans.deal,DEAL_REASON);
+   if(rs==DEAL_REASON_TP) opMotivoDeal="alvo";
+   else if(rs==DEAL_REASON_SL) opMotivoDeal="stop";
+   else if(rs==DEAL_REASON_SO) opMotivoDeal="stop out (margem)";
 }
 
 void Diagnostico()
@@ -1053,17 +1215,33 @@ void Diagnostico()
          " | ciclo R$ ",DoubleToString(cicloSaldo,2)," nivel ",cicloNivel);
 }
 
+// Registra os dados de uma operacao nova (chamado logo apos o envio)
+void PrepararOperacao(const int dir,const double vol,const double alvo,const double stop,const double spread)
+{
+   opDir=dir; opLote=vol; opNivel=MGSequencia()?cicloNivel:0;
+   opPrecoEnt=(trade.ResultPrice()>0)?trade.ResultPrice():0.0;
+   opPrecoSaida=0; opMFE=0; opMAE=0;
+   opHoraEnt=TimeCurrent(); opHoraSaida=0;
+   opScore=scoreAtual; opDRap=cDRap; opDLen=cDLen; opVel=cVel; opM1=cM1; opM5=cM5; opVW=cVW;
+   opVol=volJanela; opATR=atrPts; opSpread=spread;
+   opMotivoRobo=""; opMotivoDeal="";
+   alvoPtsCesta=alvo; stopPtsCesta=stop;
+   perdaPlanejadaCesta=vol*(stop*VPP()+CustoCt());
+   opPreparada=true;
+}
+
 void OnTick()
 {
    MqlTick tick;
    if(!SymbolInfoTick(_Symbol,tick) || tick.ask<=0 || tick.bid<=0) return;
    datetime agora=TimeCurrent();
    VerificarNovoDia();
+   ChecarModelagem();
    ColetarTicks(tick);
    AtualizarVWAP();
    Analisar(tick);
    Diagnostico();
-   if(MQLInfoInteger(MQL_TESTER) && MQLInfoInteger(MQL_VISUAL_MODE) && agora!=ultimoPainelTester)
+   if(emTestador && MQLInfoInteger(MQL_VISUAL_MODE) && agora!=ultimoPainelTester)
    { ultimoPainelTester=agora; DesenharPainel(); }
 
    Cesta c;
@@ -1072,23 +1250,32 @@ void OnTick()
    // 1) abertura / encerramento da operacao
    if(temCesta && !cestaAberta)
    {
+      // posicao que o robo nao viu abrir (reinicio do terminal ou ordem aceita depois)
       cestaAberta=true;
       saidaRecebida=false;
       slMelhor=0;
-      if(!inicioPreparado)   // robo reiniciado com posicao aberta
+      if(!opPreparada)
       {
          realizadoInicioCesta=RealizedTodayCalc();
-         CalcAlvoStop(alvoPtsCesta,stopPtsCesta);
+         double a,s; CalcAlvoStop(a,s);
          nivelPosicao=0; mgTravado=false;
          precoUltimaEntrada=c.precoMedio;
+         PrepararOperacao(c.direcao,c.volume,a,s,(tick.ask-tick.bid)/_Point);
+         opPrecoEnt=c.precoMedio;
       }
-      inicioPreparado=false;
    }
    else if(!temCesta && cestaAberta)
    {
       cestaAberta=false;
       finalizarPendente=true;
       momentoFlat=agora;
+   }
+   if(temCesta && opPrecoEnt>0)
+   {
+      double px=(c.direcao>0)?tick.bid:tick.ask;
+      double f=c.direcao*(px-opPrecoEnt)/_Point;
+      if(f>opMFE) opMFE=f;
+      if(f<opMAE) opMAE=f;
    }
    if(finalizarPendente && (saidaRecebida || agora-momentoFlat>=3))
    {
@@ -1135,56 +1322,91 @@ void OnTick()
    }
 
    // 5) novas entradas
-   if(finalizarPendente) return;
+   if(finalizarPendente || cestaAberta) return;
+   if(emTestador && BloquearSemTicksReais && (modelagemRuim || !modelagemChecada))
+   { statusTexto=modelagemRuim?"Modelagem do testador inadequada":"Verificando modelagem do testador"; return; }
    if(m<minInicio || m>=minFimEntradas) { statusTexto="Fora da janela de entradas"; return; }
    for(int b=0;b<3;b++)
       if(EmJanela(m,bloqA[b],bloqB[b])) { statusTexto="Horario bloqueado"; return; }
    if(agora<pausaAte) { statusTexto="Pausa"; return; }
    if(agora-ultimaEntrada<IntervaloEntradasSeg) return;
    if(MaximoEntradasDia>0 && EntradasHoje()>=MaximoEntradasDia) { statusTexto="Limite de entradas do dia"; return; }
-   if(SpreadMaximoPontos>0 && (tick.ask-tick.bid)/_Point>SpreadMaximoPontos) { statusTexto="Spread alto"; return; }
+   double spread=(tick.ask-tick.bid)/_Point;
+   if(SpreadMaximoPontos>0 && spread>SpreadMaximoPontos) { statusTexto="Spread alto"; return; }
    if(VPP()<=0) { statusTexto="Valor do ponto indisponivel"; return; }
    if(!FiltroVolatilidade()) return;
 
-   string motivo="";
-   int dir=SinalEntrada(tick,motivo);
-   if(dir==0) { statusTexto=motivo; return; }
+   // 5a) sinal (com espera opcional de recuo para nao comprar no topo / vender no fundo)
+   double mid=(tick.bid+tick.ask)/2.0;
+   int dir=0;
+   if(RecuoPontos>0 && pendDir!=0)
+   {
+      if(agora-pendTempo>RecuoValidadeSeg || scoreAtual*pendDir<ScoreEntrada*0.5 || cDLen*pendDir<0)
+         pendDir=0;
+      else
+      {
+         if((pendDir>0 && mid>pendExtremo) || (pendDir<0 && mid<pendExtremo)) pendExtremo=mid;
+         if(pendDir*(pendExtremo-mid)/_Point>=RecuoPontos && cDRap*pendDir>=0) { dir=pendDir; pendDir=0; }
+         else { statusTexto="Sinal de "+((pendDir>0)?"COMPRA":"VENDA")+": aguardando recuo"; return; }
+      }
+   }
+   if(dir==0)
+   {
+      string motivo="";
+      dir=SinalEntrada(tick,motivo);
+      if(dir==0) { statusTexto=motivo; return; }
+      if(RecuoPontos>0)
+      {
+         pendDir=dir; pendExtremo=mid; pendTempo=agora;
+         statusTexto="Sinal de "+((dir>0)?"COMPRA":"VENDA")+": aguardando recuo";
+         return;
+      }
+   }
 
+   // 5b) lote e alvo
    double alvo,stop; CalcAlvoStop(alvo,stop);
    double stopEnvio=(ModoMartingale==MG_POSICAO)?(MGNiveisMax*MGDistanciaPontos+MGStopFinalPontos):stop;
-   double vol=LoteLimitadoRisco(LoteDesejado(alvo,stop),stopEnvio);
-   if(MGSequencia() && Deficit()>0.01 && vol<Lotes)
-   {
-      AbandonarCiclo("sem margem de risco para o proximo nivel");
-      return;
-   }
-   if(vol<=0) { statusTexto="Sem margem de risco no dia"; return; }
-
    double preco=(dir>0)?tick.ask:tick.bid;
+   double desejado=LoteDesejado(alvo);
+   double vol=LoteLimitadoRisco(desejado,stopEnvio);
+   vol=LoteLimitadoMargem(vol,dir,preco);
+   if(MGSequencia() && Deficit()>0.01)
+   {
+      bool insuficiente=(ModoMartingale==MG_DOBRO)?(vol<desejado):(vol<Lotes);
+      if(insuficiente)
+      {
+         AbandonarCiclo("sem margem de risco/garantia para "+DoubleToString(desejado,0)+" ct (disponivel "+DoubleToString(vol,0)+")");
+         return;
+      }
+   }
+   if(vol<=0) { statusTexto="Sem margem de risco/garantia"; return; }
+   double alvoEnt=AlvoRecuperacao(alvo,vol);
+
    double sl=(dir>0)?ArredBaixo(preco-stopEnvio*_Point):ArredCima(preco+stopEnvio*_Point);
-   double tp=(dir>0)?ArredCima(preco+alvo*_Point):ArredBaixo(preco-alvo*_Point);
+   double tp=(dir>0)?ArredCima(preco+alvoEnt*_Point):ArredBaixo(preco-alvoEnt*_Point);
 
-   // prepara o estado ANTES de enviar (o fill pode chegar no mesmo tick)
    realizadoInicioCesta=RealizedTodayCalc();
-   alvoPtsCesta=alvo; stopPtsCesta=stop; nivelPosicao=0; mgTravado=false; loteCesta=vol;
-   inicioPreparado=true;
+   nivelPosicao=0; mgTravado=false; slMelhor=0;
+   saidaRecebida=false;
 
-   string cmt=(dir>0)?"SWV7_C":"SWV7_V";
+   string cmt=(dir>0)?"SWV8_C":"SWV8_V";
    if(MGSequencia() && cicloNivel>0) cmt=cmt+"_N"+IntegerToString(cicloNivel);
    if(EnviarMercado(dir,vol,sl,tp,cmt))
    {
       ultimaEntrada=agora;
       ultimaAdicao=agora;
       precoUltimaEntrada=(trade.ResultPrice()>0)?trade.ResultPrice():preco;
+      PrepararOperacao(dir,vol,alvoEnt,stop,spread);
+      // CORRECAO v8: marca a operacao como aberta JA AQUI. Antes, se o alvo/stop fosse atingido
+      // antes do proximo tick, o robo nunca via a posicao e o martingale nao subia de nivel.
+      uint rc=trade.ResultRetcode();
+      if(rc==TRADE_RETCODE_DONE || rc==TRADE_RETCODE_DONE_PARTIAL) cestaAberta=true;
       ultimoSinal=((dir>0)?"C ":"V ")+DoubleToString(vol,0)+"ct "+TimeToString(agora,TIME_SECONDS)+" | "+ResumoLeitura();
-      Print("ENTRADA ",(dir>0)?"COMPRA ":"VENDA ",DoubleToString(vol,0)," ct | alvo ",DoubleToString(alvo,0),
+      Print("ENTRADA ",(dir>0)?"COMPRA ":"VENDA ",DoubleToString(vol,0)," ct | alvo ",DoubleToString(alvoEnt,0),
             " stop ",DoubleToString(stopEnvio,0)," | ciclo R$ ",DoubleToString(cicloSaldo,2)," nivel ",cicloNivel," | ",ResumoLeitura());
       statusTexto="Entrada "+((dir>0)?"COMPRA ":"VENDA ")+DoubleToString(vol,0)+" ct";
    }
    else
-   {
-      inicioPreparado=false;
       ultimaEntrada=agora;   // evita metralhar ordens recusadas
-   }
 }
 //+------------------------------------------------------------------+
