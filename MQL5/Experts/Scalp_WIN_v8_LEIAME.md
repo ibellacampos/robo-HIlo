@@ -87,6 +87,23 @@ Com 2 contratos de base, os valores dobram, e o ciclo perdido chega a −R$ 195 
 
 ---
 
+## 4b. Proteção mensal (v8.1)
+
+Criada a partir da análise de novembro de 2026 no backtest. Setembro e outubro tiveram 2,3% de ciclos perdidos; novembro teve 5,3%. O ponto de equilíbrio é 5,5%. Novembro chegou a +R$ 1.008 em 11/11 e devolveu tudo, fechando em −R$ 272.
+
+**Como funciona:** quando o lucro do mês chega a R$ 800 (`ProtecaoMensalAtivaReais`), o robô passa a guardar o melhor fechamento do mês. A perda permitida em cada dia vira o **menor valor** entre os R$ 300 normais e a distância até o piso (50% do melhor resultado, `ProtecaoMensalPisoPct`). Se essa distância for menor que R$ 40, o robô não opera até o mês seguinte. O lote do martingale também respeita esse limite.
+
+**Efeito simulado** sobre as 3.925 operações do backtest (líquido estimado):
+
+| | Setembro | Outubro | Novembro |
+|---|---|---|---|
+| v8 | +5.433 | +5.816 | **−272** |
+| v8.1 | +5.433 | +5.816 | **+466** |
+
+Em setembro e outubro nada muda, porque eles nunca devolveram metade do pico.
+
+**Limite dessa proteção:** ela só atua depois que o mês já lucrou R$ 800. Um mês que começa com vários dias de perda seguidos, antes de formar esse colchão, ainda pode fechar negativo. Nenhuma configuração garante 100% dos meses positivos.
+
 ## 5. Como testar
 1. Compile no MetaEditor (F7).
 2. No Testador: WIN$, M1, modelagem **"Todos os ticks baseados em ticks reais"**. Se o log mostrar `ERRO DE MODELAGEM`, a corretora não tem ticks reais para o período; teste um período mais curto e recente.

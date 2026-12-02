@@ -1,6 +1,7 @@
 //+------------------------------------------------------------------+
 //| Scalp_WIN_v8_PTBR.mq5                                            |
-//| v8.00 - score de fluxo tick a tick + martingale 1-2-4-8 com alvo |
+//| v8.10 - score de fluxo tick a tick + martingale 1-2-4-8 com alvo |
+//|         + PROTECAO MENSAL (o mes nao devolve mais que 50% do pico)|
 //|         ajustado para fechar o ciclo no lucro + diario CSV de    |
 //|         cada operacao.                                           |
 //|                                                                  |
@@ -14,7 +15,7 @@
 //| EXPERIMENTAL. Testar no Testador ("todos os ticks baseados em    |
 //| ticks reais") e em conta DEMO. Nao ha garantia de resultado.     |
 //+------------------------------------------------------------------+
-#property version     "8.00"
+#property version     "8.10"
 #property description "Scalp WIN v8: score de fluxo tick a tick + micro-tendencia M1/M5 + VWAP"
 #property description "Martingale 1-2-4-8 com alvo ajustado para fechar o ciclo no lucro, com travas de risco"
 #property description "Diario CSV detalhado de cada operacao (pasta Common\\Files)"
@@ -109,6 +110,10 @@ input double PerdaMaximaDiaReais      = 300;
 input double ProtegerLucroAPartirDe   = 300;    // Ativa protecao do lucro do dia (0 = desliga)
 input double DevolucaoMaximaPercent   = 40;     // Para se devolver X% do pico do dia
 input int    MaximoEntradasDia        = 0;      // 0 = sem limite
+input bool   ProtecaoMensal           = true;   // Protege o lucro acumulado do mes
+input double ProtecaoMensalAtivaReais = 800;    // Liga quando o lucro do mes chega a R$ X
+input double ProtecaoMensalPisoPct    = 50;     // O mes nunca fecha abaixo de X% do seu melhor resultado
+input double ProtecaoMensalMinDiaReais= 40;     // Se a folga ate o piso for menor que isso, para ate o proximo mes
 
 input group "06 | HORARIO DO SERVIDOR (HH:MM)"
 input string HorarioInicio            = "09:05";
@@ -205,6 +210,10 @@ datetime pausaAte=0;
 int      opsDia=0, ganhosDia=0, perdasDia=0, ciclosPerdidosDia=0, ciclosRecuperadosDia=0;
 string   statusTexto="Iniciando", ultimaSaida="-", ultimoSinal="-";
 datetime ultimoDiag=0, ultimoPainelTester=0;
+
+// Protecao mensal
+double   mesAntesHoje=0, picoMes=0, pisoMes=0, perdaDiaEfetiva=0;
+bool     mesTravado=false;
 
 // Verificacao da modelagem do testador
 bool     emTestador=false, modelagemChecada=false, modelagemRuim=false;
@@ -680,7 +689,7 @@ double Deficit()   { return MathMax(0.0,-cicloSaldo); }
 double FolgaRisco()
 {
    double f=1e12;
-   if(PerdaMaximaDiaReais>0) f=PerdaMaximaDiaReais+RealizedToday();
+   if(perdaDiaEfetiva>0) f=perdaDiaEfetiva+RealizedToday();
    if(ModoMartingale!=MG_DESLIGADO && MGPerdaMaximaCicloReais>0) f=MathMin(f,MGPerdaMaximaCicloReais-Deficit());
    return f;
 }
@@ -991,6 +1000,45 @@ void Parar(const string motivo)
    Print("Robo parado ate o proximo dia: ",motivo," | operacoes ",opsDia," ganhos ",ganhosDia," perdas ",perdasDia,
          " | ciclos recuperados ",ciclosRecuperadosDia," perdidos ",ciclosPerdidosDia);
 }
+// Resultado do mes ate ontem e o melhor fechamento diario do mes.
+// A perda permitida hoje e limitada para que o mes nao caia abaixo do piso.
+void AtualizarMes()
+{
+   perdaDiaEfetiva=PerdaMaximaDiaReais;
+   mesAntesHoje=0; picoMes=0; pisoMes=0; mesTravado=false;
+   MqlDateTime d; TimeToStruct(TimeCurrent(),d);
+   d.day=1; d.hour=0; d.min=0; d.sec=0;
+   datetime iniMes=StructToTime(d);
+   datetime iniHoje=InicioDoDia();
+   if(iniHoje>iniMes && HistorySelect(iniMes,iniHoje-1))
+   {
+      double acc=0;
+      int diaAnt=-1;
+      int n=HistoryDealsTotal();
+      for(int i=0;i<n;i++)
+      {
+         ulong tk=HistoryDealGetTicket(i);
+         if(HistoryDealGetString(tk,DEAL_SYMBOL)!=_Symbol) continue;
+         if((ulong)HistoryDealGetInteger(tk,DEAL_MAGIC)!=NumeroMagico) continue;
+         ENUM_DEAL_TYPE ty=(ENUM_DEAL_TYPE)HistoryDealGetInteger(tk,DEAL_TYPE);
+         if(ty!=DEAL_TYPE_BUY && ty!=DEAL_TYPE_SELL) continue;
+         MqlDateTime dd; TimeToStruct((datetime)HistoryDealGetInteger(tk,DEAL_TIME),dd);
+         if(diaAnt!=-1 && dd.day_of_year!=diaAnt && acc>picoMes) picoMes=acc;   // fechamento do dia anterior
+         diaAnt=dd.day_of_year;
+         acc+=HistoryDealGetDouble(tk,DEAL_PROFIT)+HistoryDealGetDouble(tk,DEAL_SWAP)
+             +HistoryDealGetDouble(tk,DEAL_COMMISSION)+HistoryDealGetDouble(tk,DEAL_FEE);
+         if(DescontarCustoEstimado && (ENUM_DEAL_ENTRY)HistoryDealGetInteger(tk,DEAL_ENTRY)!=DEAL_ENTRY_IN)
+            acc-=CustoCt()*HistoryDealGetDouble(tk,DEAL_VOLUME);
+      }
+      if(acc>picoMes) picoMes=acc;
+      mesAntesHoje=acc;
+   }
+   if(!ProtecaoMensal || picoMes<ProtecaoMensalAtivaReais) return;
+   pisoMes=picoMes*ProtecaoMensalPisoPct/100.0;
+   double folga=mesAntesHoje-pisoMes;
+   if(folga<ProtecaoMensalMinDiaReais) { mesTravado=true; return; }
+   if(perdaDiaEfetiva<=0 || folga<perdaDiaEfetiva) perdaDiaEfetiva=folga;
+}
 void VerificarNovoDia()
 {
    MqlDateTime dt; TimeToStruct(TimeCurrent(),dt);
@@ -1002,6 +1050,13 @@ void VerificarNovoDia()
    cicloSaldo=0; cicloNivel=0; pendDir=0;
    ultimaSaida="-";
    cacheRealSeg=0;
+   AtualizarMes();
+   if(mesTravado)
+      Print("PROTECAO MENSAL: mes em R$ ",DoubleToString(mesAntesHoje,2)," (melhor R$ ",DoubleToString(picoMes,2),
+            ", piso R$ ",DoubleToString(pisoMes,2),"). Sem operacoes ate o proximo mes.");
+   else if(perdaDiaEfetiva<PerdaMaximaDiaReais)
+      Print("Protecao mensal: perda maxima de hoje reduzida para R$ ",DoubleToString(perdaDiaEfetiva,2),
+            " (mes R$ ",DoubleToString(mesAntesHoje,2),", piso R$ ",DoubleToString(pisoMes,2),")");
 }
 
 //+------------------------------------------------------------------+
@@ -1037,7 +1092,7 @@ void DesenharPainel()
       ObjectSetInteger(0,fundo,OBJPROP_XDISTANCE,PainelDistanciaX);
       ObjectSetInteger(0,fundo,OBJPROP_YDISTANCE,PainelDistanciaY);
       ObjectSetInteger(0,fundo,OBJPROP_XSIZE,450);
-      ObjectSetInteger(0,fundo,OBJPROP_YSIZE,330);
+      ObjectSetInteger(0,fundo,OBJPROP_YSIZE,350);
       ObjectSetInteger(0,fundo,OBJPROP_BGCOLOR,C'20,24,32');
       ObjectSetInteger(0,fundo,OBJPROP_COLOR,C'60,70,90');
       ObjectSetInteger(0,fundo,OBJPROP_BORDER_TYPE,BORDER_FLAT);
@@ -1065,7 +1120,7 @@ void DesenharPainel()
    double alvoProx=AlvoRecuperacao(alvo,prox);
 
    int y=8;
-   Rotulo("T","SCALP WIN v8 | FLUXO + MARTINGALE "+NomeModoMG(),y,clrWhite,PainelFonte+2); y+=24;
+   Rotulo("T","SCALP WIN v8.1 | FLUXO + MARTINGALE "+NomeModoMG(),y,clrWhite,PainelFonte+2); y+=24;
    Rotulo("S","Status: "+estado,y,cor); y+=20;
    Rotulo("SC","Score: "+DoubleToString(scoreAtual,0)+"  ("+lado+", gatilho "+DoubleToString(ScoreEntrada,0)+")",y,
           scoreAtual>0?clrDeepSkyBlue:(scoreAtual<0?clrTomato:clrSilver),PainelFonte+1); y+=20;
@@ -1078,7 +1133,10 @@ void DesenharPainel()
    Rotulo("TT","Total do dia: R$ "+DoubleToString(total,2)+"   (pico R$ "+DoubleToString(picoDia,2)+")",y,total>=0?clrLimeGreen:clrTomato,PainelFonte+1); y+=20;
    double falta=MetaDiariaReais-total;
    Rotulo("M",(MetaDiariaReais<=0)?"Meta desligada":(falta<=0?"META ATINGIDA":"Meta R$ "+DoubleToString(MetaDiariaReais,0)+": faltam R$ "+DoubleToString(falta,2)+
-          "  | Perda max R$ "+DoubleToString(PerdaMaximaDiaReais,0)),y,clrGold); y+=18;
+          "  | Perda max hoje R$ "+DoubleToString(perdaDiaEfetiva,0)),y,clrGold); y+=18;
+   double mesTotal=mesAntesHoje+total;
+   Rotulo("MES","Mes: R$ "+DoubleToString(mesTotal,2)+"  (melhor R$ "+DoubleToString(MathMax(picoMes,mesTotal),2)+")"+
+          ((pisoMes>0)?"  | piso R$ "+DoubleToString(pisoMes,2):"")+(mesTravado?"  TRAVADO":""),y,mesTotal>=0?clrLimeGreen:clrTomato); y+=18;
    Rotulo("OP","Operacoes: "+IntegerToString(opsDia)+"  Ganhos: "+IntegerToString(ganhosDia)+"  Perdas: "+IntegerToString(perdasDia)+
           "  Acerto: "+DoubleToString(acerto,1)+"%",y,clrWhite); y+=18;
    Rotulo("AS","Proxima: "+DoubleToString(prox,0)+" ct | alvo "+DoubleToString(alvoProx,0)+" pts | stop "+DoubleToString(stop,0)+" pts",y,clrWhite); y+=20;
@@ -1106,7 +1164,8 @@ int OnInit()
       EMARapidaM1<1 || EMALentaM1<=EMARapidaM1 || EMAM5<2 || PeriodoATR<2 ||
       AlvoMinPontos<=0 || AlvoMaxPontos<AlvoMinPontos || StopMinPontos<=0 || StopMaxPontos<StopMinPontos ||
       DevolucaoMaximaPercent<=0 || DevolucaoMaximaPercent>100 || IntervaloEntradasSeg<0 || RecuoPontos<0 ||
-      MGPerdaMinimaNivelPct<0 || MGPerdaMinimaNivelPct>100)
+      MGPerdaMinimaNivelPct<0 || MGPerdaMinimaNivelPct>100 ||
+      ProtecaoMensalPisoPct<0 || ProtecaoMensalPisoPct>=100 || ProtecaoMensalAtivaReais<0)
    {
       Print("Parametros invalidos.");
       return INIT_PARAMETERS_INCORRECT;
@@ -1291,7 +1350,8 @@ void OnTick()
    if(total>picoDia) picoDia=total;
    if(!paradoDia)
    {
-      if(PerdaMaximaDiaReais>0 && total<=-PerdaMaximaDiaReais) Parar("perda maxima do dia (R$ "+DoubleToString(total,2)+")");
+      if(mesTravado) Parar("protecao mensal: mes travado em R$ "+DoubleToString(mesAntesHoje,2));
+      else if(perdaDiaEfetiva>0 && total<=-perdaDiaEfetiva) Parar("perda maxima do dia (R$ "+DoubleToString(total,2)+")");
       else if(MetaDiariaReais>0 && total>=MetaDiariaReais) Parar("META DO DIA ATINGIDA (R$ "+DoubleToString(total,2)+")");
       else if(ProtegerLucroAPartirDe>0 && picoDia>=ProtegerLucroAPartirDe && total<=picoDia*(1.0-DevolucaoMaximaPercent/100.0))
          Parar("protecao do lucro (pico R$ "+DoubleToString(picoDia,2)+")");
