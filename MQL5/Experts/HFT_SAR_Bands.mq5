@@ -22,7 +22,7 @@
 //|   (as saidas nao aparecem no video).                             |
 //| [INFERIDO] Papel das Bandas: nao deu para ver; filtro opcional.  |
 //+------------------------------------------------------------------+
-#property version     "1.10"
+#property version     "1.20"
 #property description "HFT SAR + BANDS: ordens stop a 25 pts contra o lado do SAR, stop no extremo das velas e saida pelo SAR. Recriacao a partir de video."
 #include <Trade/Trade.mqh>
 
@@ -36,8 +36,10 @@ enum ENUM_FILTRO_BANDA { BANDA_NENHUM=0,      // Sem filtro (como observado)
                        };
 
 input group "01 - GERAL"
-input long   NumeroMagico = 1001;               // Numero magico
+input string NomeSet = "padrao";                // Nome desta configuracao (aparece no painel e nas ordens)
+input long   NumeroMagico = 0;                  // Numero magico (0 = gerado a partir do NomeSet; use um diferente por set)
 input string Comentario = "HFT TRADE V1";       // Comentario das ordens
+input bool   TotalSoDestaSessao = false;        // Painel: LUCRO TOTAL so desde que o robo foi colocado no grafico
 input bool   PermitirNoTestador = true;         // Operar no testador
 input bool   PermitirEmDemo = true;             // Operar em conta demo
 input bool   PermitirEmContaReal = false;       // Operar em conta real (bloqueado por padrao)
@@ -94,7 +96,9 @@ string prefixo;
 bool testador=false, visual=false, diaParado=false;
 datetime diaAtual=0, ultimaRecolocacao=0, ultimaBarraTrailing=0, ultimaBarraPainel=0;
 double lucroDia=0, lucroTotal=0, picoAberto=0;
-string estado="Iniciando";
+string estado="Iniciando", comentarioOrdem="";
+long magico=0;
+datetime inicioSessao=0;
 
 //+------------------------------------------------------------------+
 int ConverterHorario(string t)
@@ -133,7 +137,7 @@ double Indicador(const int h, const int buffer, const int shift)
 // Resultado realizado: lido do historico no inicio e somado a cada negocio fechado.
 double ResultadoDeal(const ulong d)
 {
-   if(HistoryDealGetString(d,DEAL_SYMBOL)!=_Symbol || HistoryDealGetInteger(d,DEAL_MAGIC)!=NumeroMagico) return 0;
+   if(HistoryDealGetString(d,DEAL_SYMBOL)!=_Symbol || HistoryDealGetInteger(d,DEAL_MAGIC)!=magico) return 0;
    long tp=HistoryDealGetInteger(d,DEAL_TYPE);
    if(tp!=DEAL_TYPE_BUY && tp!=DEAL_TYPE_SELL) return 0;
    return HistoryDealGetDouble(d,DEAL_PROFIT)+HistoryDealGetDouble(d,DEAL_COMMISSION)+HistoryDealGetDouble(d,DEAL_SWAP)+HistoryDealGetDouble(d,DEAL_FEE);
@@ -148,8 +152,9 @@ void LerHistoricoInicial()
    {
       ulong d=HistoryDealGetTicket(i); if(d==0) continue;
       double r=ResultadoDeal(d); if(r==0) continue;
-      lucroTotal+=r;
-      if((datetime)HistoryDealGetInteger(d,DEAL_TIME)>=hoje) lucroDia+=r;
+      datetime t=(datetime)HistoryDealGetInteger(d,DEAL_TIME);
+      if(!TotalSoDestaSessao || t>=inicioSessao) lucroTotal+=r;
+      if(t>=hoje) lucroDia+=r;
    }
 }
 void OnTradeTransaction(const MqlTradeTransaction &tr,const MqlTradeRequest &rq,const MqlTradeResult &rs)
@@ -161,8 +166,8 @@ void OnTradeTransaction(const MqlTradeTransaction &tr,const MqlTradeRequest &rq,
 }
 
 //+------------------------------------------------------------------+
-bool MinhaPosicao() { return PositionGetString(POSITION_SYMBOL)==_Symbol && PositionGetInteger(POSITION_MAGIC)==NumeroMagico; }
-bool MinhaOrdem()   { return OrderGetString(ORDER_SYMBOL)==_Symbol && OrderGetInteger(ORDER_MAGIC)==NumeroMagico; }
+bool MinhaPosicao() { return PositionGetString(POSITION_SYMBOL)==_Symbol && PositionGetInteger(POSITION_MAGIC)==magico; }
+bool MinhaOrdem()   { return OrderGetString(ORDER_SYMBOL)==_Symbol && OrderGetInteger(ORDER_MAGIC)==magico; }
 
 int ContarPosicoes(double &lucroAberto)
 {
@@ -325,8 +330,8 @@ void GerenciarPendentes(const int nPos)
    double v=Contratos;
    for(int k=0;k<faltam;k++)
    {
-      bool ok=(lado>0?negociador.BuyStop(v,alvo,_Symbol,0,0,ORDER_TIME_GTC,0,Comentario)
-                     :negociador.SellStop(v,alvo,_Symbol,0,0,ORDER_TIME_GTC,0,Comentario));
+      bool ok=(lado>0?negociador.BuyStop(v,alvo,_Symbol,0,0,ORDER_TIME_GTC,0,comentarioOrdem)
+                     :negociador.SellStop(v,alvo,_Symbol,0,0,ORDER_TIME_GTC,0,comentarioOrdem));
       if(!ok) { estado="Ordem recusada: "+negociador.ResultRetcodeDescription(); break; }
    }
    ultimaRecolocacao=TimeCurrent();
@@ -369,16 +374,16 @@ void Painel()
    double aberto=0; int n=ContarPosicoes(aberto);
    color azul=C'70,170,230', rot=C'150,150,150', verde=C'90,200,90', verm=C'110,110,230';
    Texto("T0",10,12,"+ HFT TRADE V1",azul,10);
-   Texto("T1",10,28,"SAR + BANDS | "+StringSubstr(EnumToString(TempoGrafico),7),rot,7);
+   Texto("T1",10,28,"SAR + BANDS | "+StringSubstr(EnumToString(TempoGrafico),7)+" | SET: "+NomeSet,rot,7);
    Texto("A0",14,52,"LUCRO ABERTO",rot,8);  Texto("A1",140,52,Moeda(aberto),aberto>=0?verde:verm,9);
    Texto("B0",14,74,"LUCRO DO DIA",rot,8);  Texto("B1",140,74,Moeda(lucroDia),lucroDia>=0?verde:verm,9);
-   Texto("C0",14,96,"LUCRO TOTAL",rot,8);   Texto("C1",140,96,Moeda(lucroTotal),lucroTotal>=0?verde:verm,9);
+   Texto("C0",14,96,TotalSoDestaSessao?"LUCRO SESSAO":"LUCRO TOTAL",rot,8);   Texto("C1",140,96,Moeda(lucroTotal),lucroTotal>=0?verde:verm,9);
    Texto("D0",14,118,"POSICOES",rot,8);     Texto("D1",140,118,IntegerToString(n)+(n==1?" aberta":" abertas"),n>0?azul:rot,9);
    bool demo=((ENUM_ACCOUNT_TRADE_MODE)AccountInfoInteger(ACCOUNT_TRADE_MODE)!=ACCOUNT_TRADE_MODE_REAL);
    Texto("G0",14,140,"STOP GAIN",rot,8);
    Texto("G1",140,140,StringFormat("R$ %.0f / %.0f",AlvoReaisPosicao,AlvoReaisCesta),azul,8);
    Texto("E0",14,160,"CONTA",rot,8);        Texto("E1",140,160,demo?"DEMO":"REAL",azul,8);
-   Texto("F0",14,178,estado,C'200,180,110',7);
+   Texto("F0",14,178,"#"+IntegerToString(magico)+" | "+estado,C'200,180,110',7);
    ChartRedraw(0);
 }
 void LimparObjetos() { for(int i=ObjectsTotal(0,0,-1)-1;i>=0;i--) { string n=ObjectName(0,i,0,-1); if(StringFind(n,prefixo)==0) ObjectDelete(0,n); } }
@@ -396,11 +401,21 @@ int OnInit()
    hSAR=iSAR(_Symbol,TempoGrafico,SarPasso,SarMaximo);
    hBB=iBands(_Symbol,TempoGrafico,BandasPeriodo,0,BandasDesvio,PRICE_CLOSE);
    if(hSAR==INVALID_HANDLE || hBB==INVALID_HANDLE) { Print("HFT: falha ao criar indicadores."); return INIT_FAILED; }
-   negociador.SetExpertMagicNumber((ulong)NumeroMagico);
+   magico=NumeroMagico;
+   if(magico<=0)
+   {  // numero estavel derivado do nome do set (mesmo nome = mesmo numero)
+      ulong h=5381; string nome=NomeSet+"|"+_Symbol;
+      for(int i=0;i<StringLen(nome);i++) h=(h*33+(ulong)StringGetCharacter(nome,i))%2147483647;
+      magico=(long)(100000+h%900000000);
+   }
+   comentarioOrdem=StringSubstr(Comentario+" "+NomeSet,0,31);
+   inicioSessao=TimeCurrent();
+   negociador.SetExpertMagicNumber((ulong)magico);
    negociador.SetDeviationInPoints((ulong)DesvioMaximoPontos);
    negociador.SetTypeFillingBySymbol(_Symbol);
    negociador.LogLevel(LOG_LEVEL_ERRORS);
-   prefixo="HFT_"+IntegerToString(NumeroMagico)+"_";
+   prefixo="HFT_"+IntegerToString(magico)+"_";
+   PrintFormat("HFT: set '%s', numero magico %I64d",NomeSet,magico);
    if((ENUM_ACCOUNT_MARGIN_MODE)AccountInfoInteger(ACCOUNT_MARGIN_MODE)!=ACCOUNT_MARGIN_MODE_RETAIL_HEDGING)
       Print("ATENCAO: conta NETTING. No video a conta e HEDGING (cada ordem vira uma posicao separada).");
    visual=(!testador || MQLInfoInteger(MQL_VISUAL_MODE));
