@@ -23,12 +23,16 @@
 //| sobre resultado realizado + aberto e criterio de otimizacao que  |
 //| premia a porcentagem de dias positivos.                          |
 //+------------------------------------------------------------------+
-#property version   "2.00"
+#property version   "2.10"
 #property description "EA14: reacao de preco com grade/martingale, saida pelo preco medio e protecoes diarias."
 #include <Trade/Trade.mqh>
 
 enum ENUM_MODO_SINAL { SINAL_REVERSAO=0, SINAL_CONTINUACAO=1 };
 enum ENUM_BASE_STOP  { STOP_PRIMEIRA=0, STOP_PRECO_MEDIO=1 };
+enum ENUM_MODO_LOTE  { LOTE_MULTIPLICADOR=0,  // Fixo / multiplicador apos perda (grupo 03B)
+                       LOTE_RECUPERACAO=1,    // Recuperacao: lote para recuperar a perda do dia
+                       LOTE_ANTIMARTINGALE=2  // Anti-martingale: aumenta so com o lucro do dia
+                     };
 
 input group "01 - GERAL"
 input long   NumeroMagico = 8202514;            // Numero magico
@@ -55,6 +59,13 @@ input group "03B - MARTINGALE ENTRE CICLOS"
 input double MultiplicadorAposPerda = 1.0;      // Multiplica o lote base apos ciclo perdedor (1 = desligado)
 input int    PassosMaximosMartingale = 0;       // Passos maximos de martingale (0 = desligado)
 input bool   ZerarMartingaleNovoDia = true;     // Volta ao lote inicial a cada dia
+
+input group "03C - GERENCIAMENTO DE LOTE E ORCAMENTO DO DIA"
+input ENUM_MODO_LOTE ModoLote = LOTE_MULTIPLICADOR; // Como o lote cresce
+input double LoteMaximo = 5;                    // Lote maximo de uma entrada (0 = sem limite)
+input double DegrauAntiMartingale = 100;        // Anti-martingale: +1 x Contratos a cada R$ X de lucro no dia
+input bool   RespeitarOrcamentoDia = true;      // Reduz o lote para a perda no stop caber no que resta da PerdaMaximaDia
+input int    MargemEscorregamentoPontos = 10;   // Folga para escorregamento no calculo do orcamento (pontos)
 
 input group "04 - SAIDA (pontos)"
 input int    AlvoPontos = 20;                   // Alvo sobre o preco medio
@@ -101,7 +112,7 @@ int minInicio=-1, minFim=-1, minZeragem=-1;
 datetime ultimaBarra=0, fimUltimoCiclo=0, inicioCiclo=0, diaAtual=0, ultimaBarraPainel=0;
 Estat eDia, eSemana, eMes, eTotal;
 int niveisCiclo=0, passoMartingale=0, perdasSeguidas=0, hEMA=INVALID_HANDLE;
-double precoUltimaEntrada=0, precoPrimeiraEntrada=0, melhorSL=0, picoDia=0, loteBaseCiclo=0;
+double precoUltimaEntrada=0, precoPrimeiraEntrada=0, melhorSL=0, picoDia=0, loteBaseCiclo=0, debitoDia=0;
 
 //+------------------------------------------------------------------+
 int ConverterHorario(string t)
@@ -150,7 +161,57 @@ double LotePermitido(const double desejado, const double volAtual)
    if(v<mn-1e-9 || v<=0) return 0;
    return v;
 }
-double LoteBase() { return Contratos*MathPow(MathMax(1.0,MultiplicadorAposPerda),passoMartingale); }
+double LoteBase()
+{
+   double v=Contratos, vp=ValorPonto();
+   if(ModoLote==LOTE_RECUPERACAO)
+   {  // lote que recupera a perda acumulada do dia + o ganho normal de 1 alvo
+      double ganhoContrato=(AlvoPontos-MargemEscorregamentoPontos/2.0)*vp;
+      if(debitoDia>0 && ganhoContrato>0) v=Contratos+Contratos*MathCeil(debitoDia/(ganhoContrato*Contratos));
+   }
+   else if(ModoLote==LOTE_ANTIMARTINGALE)
+   {  // so arrisca mais com dinheiro ja ganho no dia
+      if(DegrauAntiMartingale>0 && eDia.lucro>0) v=Contratos*(1+MathFloor(eDia.lucro/DegrauAntiMartingale));
+   }
+   else v=Contratos*MathPow(MathMax(1.0,MultiplicadorAposPerda),passoMartingale);
+   if(LoteMaximo>0) v=MathMin(v,LoteMaximo);
+   return v;
+}
+
+// Perda do ciclo (R$) se o stop for atingido, com folga de escorregamento; -1 = sem stop definido.
+double RiscoCiclo(const int lado, const double vol, const double medio, const double primeira)
+{
+   double vp=ValorPonto(); if(vp<=0 || vol<=0) return -1;
+   double perda=DBL_MAX;
+   if(StopPontos>0)
+   {
+      double base=(BaseStop==STOP_PRIMEIRA && primeira>0?primeira:medio);
+      double dist=(medio-(base-lado*StopPontos*_Point))*lado/_Point;
+      perda=MathMax(0.0,dist)*vp*vol;
+   }
+   if(StopFinanceiroCiclo>0) perda=MathMin(perda,StopFinanceiroCiclo);
+   if(perda==DBL_MAX) return -1;
+   return perda+MargemEscorregamentoPontos*vp*vol;
+}
+double OrcamentoRestante() { return (PerdaMaximaDia>0?PerdaMaximaDia+eDia.lucro:DBL_MAX); }
+
+// Maior lote <= desejado que respeita limites e orcamento do dia (0 = nao cabe).
+double LoteNoOrcamento(const int lado, const double desejado, const Cesta &c, const double preco)
+{
+   double v=LotePermitido(desejado,c.vol);
+   if(!RespeitarOrcamentoDia || PerdaMaximaDia<=0 || v<=0) return v;
+   double st=SymbolInfoDouble(_Symbol,SYMBOL_VOLUME_STEP), mn=SymbolInfoDouble(_Symbol,SYMBOL_VOLUME_MIN);
+   if(st<=0) st=(mn>0?mn:1);
+   double orc=OrcamentoRestante();
+   while(v>=mn-1e-9 && v>0)
+   {
+      double nv=c.vol+v, nm=(c.precoMedio*c.vol+preco*v)/nv;
+      double r=RiscoCiclo(lado,nv,nm,c.n>0 && precoPrimeiraEntrada>0?precoPrimeiraEntrada:preco);
+      if(r<0 || r<=orc) return v;
+      v=NormalizeDouble(v-st,8);
+   }
+   return 0;
+}
 double LoteNivel(const int k) { double b=(loteBaseCiclo>0?loteBaseCiclo:LoteBase()); return b*MathPow(MultiplicadorGrade,k-1); }
 
 //+------------------------------------------------------------------+
@@ -311,7 +372,7 @@ void SalvarDia()
    if(testador) return;
    GlobalVariableSet(prefixo+"DIA",(double)diaAtual); GlobalVariableSet(prefixo+"PICO",picoDia);
    GlobalVariableSet(prefixo+"PERDAS",perdasSeguidas); GlobalVariableSet(prefixo+"BLOQ",diaBloqueado?1:0);
-   GlobalVariableSet(prefixo+"PASSO",passoMartingale);
+   GlobalVariableSet(prefixo+"PASSO",passoMartingale); GlobalVariableSet(prefixo+"DEB",debitoDia);
 }
 double LerGV(const string n, const double padrao) { return GlobalVariableCheck(prefixo+n)?GlobalVariableGet(prefixo+n):padrao; }
 
@@ -329,6 +390,7 @@ void VerificarNovoDia()
    bool primeiro=(diaAtual==0);
    diaAtual=d; diaBloqueado=false; motivoBloqueio=""; picoDia=0; perdasSeguidas=0; historicoSujo=true;
    if(!primeiro && ZerarMartingaleNovoDia) passoMartingale=0;
+   if(!primeiro) debitoDia=0;
    SalvarDia();
 }
 
@@ -352,6 +414,7 @@ bool ChecarLimitesDia(const Cesta &c)
 void FinalizarCiclo()
 {
    double r=ResultadoDesde(inicioCiclo>0?inicioCiclo-1:diaAtual);
+   if(r<0) debitoDia+=-r; else debitoDia=MathMax(0.0,debitoDia-r);
    if(r<0)
    {
       perdasSeguidas++;
@@ -535,11 +598,11 @@ void Painel()
    Texto("H0",8,148,contaNetting?"Netting":"Hedging",br,9);
    Texto("H1",110,148,DoubleToString(c.lucro,2),c.lucro>=0?verde:verm,9);
    Texto("H2",200,148,StringFormat("%d/%d",c.n>0?niveisCiclo:0,NiveisMaximos),br,9);
-   Texto("L0",8,166,"Dia+aberto",rot); Texto("L1",110,166,"Pico do dia",rot); Texto("L2",200,166,"Mart./Perdas",rot);
+   Texto("L0",8,166,"Dia+aberto",rot); Texto("L1",110,166,"Pico do dia",rot); Texto("L2",200,166,ModoLote==LOTE_RECUPERACAO?"Debito/Perdas":"Mart./Perdas",rot);
    double dia=eDia.lucro+c.lucro;
    Texto("M0",8,180,DoubleToString(dia,2),dia>=0?verde:verm,9);
    Texto("M1",110,180,DoubleToString(picoDia,2)+(AtivarProtecaoDia>0 && picoDia>=AtivarProtecaoDia?" (trav.)":""),br,9);
-   Texto("M2",200,180,StringFormat("%d / %d",passoMartingale,perdasSeguidas),br,9);
+   Texto("M2",200,180,ModoLote==LOTE_RECUPERACAO?StringFormat("%.0f / %d",debitoDia,perdasSeguidas):StringFormat("%d / %d",passoMartingale,perdasSeguidas),br,9);
    Texto("I0",8,200,"Lado",rot); Texto("I1",60,200,"Volume",rot); Texto("I2",120,200,"Preco medio",rot); Texto("I3",200,200,"Pontos",rot);
    double pts=0; if(c.n>0) pts=(c.lado>0?t.bid-c.precoMedio:c.precoMedio-t.ask)/_Point;
    Texto("J0",8,214,"Buy",C'80,160,255',9);  Texto("J1",60,214,DoubleToString(c.lado>0?c.vol:0,2),br,9);
@@ -574,7 +637,8 @@ int OnInit()
       EspacamentoGradePontos<=0 || NiveisMaximos<1 || NiveisMaximos>10 || MultiplicadorGrade<=0 || MultiplicadorAposPerda<1 ||
       PassosMaximosMartingale<0 || AlvoPontos<=0 || StopPontos<0 || TrailingInicioPontos<0 || TrailingDistanciaPontos<0 ||
       PerdaMaximaDia<0 || GanhoMaximoDia<0 || CiclosMaximosDia<0 || PerdasSeguidasMaximas<0 || EsperaAposCicloVelas<0 || DesvioMaximoPontos<0 ||
-      StopFinanceiroCiclo<0 || LimiteContratosTotal<0 || AtivarProtecaoDia<0 || RecuoMaximoDia<0 || PeriodoEMA<1 || SpreadMaximoPontos<0)
+      StopFinanceiroCiclo<0 || LimiteContratosTotal<0 || AtivarProtecaoDia<0 || RecuoMaximoDia<0 || PeriodoEMA<1 || SpreadMaximoPontos<0 ||
+      LoteMaximo<0 || DegrauAntiMartingale<0 || MargemEscorregamentoPontos<0)
    { Print("EA14: parametros invalidos (niveis 1..10, corpo 0..1, multiplicadores >= 1, valores nao negativos)."); return INIT_PARAMETERS_INCORRECT; }
    if(StopPontos>0 && BaseStop==STOP_PRIMEIRA && NiveisMaximos>1 && StopPontos<=(NiveisMaximos-1)*EspacamentoGradePontos)
       Print("ATENCAO: o stop fica antes do ultimo nivel da grade; os niveis alem do stop nunca serao usados.");
@@ -583,6 +647,10 @@ int OnInit()
    if(LimiteContratosTotal>0 && LimiteContratosTotal<=Contratos && (NiveisMaximos>1 || PassosMaximosMartingale>0))
       Print("ATENCAO: com LimiteContratosTotal = Contratos, grade e martingale nao conseguem aumentar a posicao.");
 
+   if(RespeitarOrcamentoDia && PerdaMaximaDia>0 && StopPontos<=0 && StopFinanceiroCiclo<=0)
+      Print("ATENCAO: sem StopPontos nem StopFinanceiroCiclo o orcamento do dia nao consegue limitar o lote; so a PerdaMaximaDia fecha a posicao.");
+   if(ModoLote==LOTE_RECUPERACAO && StopFinanceiroCiclo>0)
+      Print("ATENCAO: no modo recuperacao use StopFinanceiroCiclo=0; um stop em R$ fixo encolhe o stop em pontos quando o lote aumenta.");
    contaNetting=((ENUM_ACCOUNT_MARGIN_MODE)AccountInfoInteger(ACCOUNT_MARGIN_MODE)!=ACCOUNT_MARGIN_MODE_RETAIL_HEDGING);
    negociador.SetExpertMagicNumber((ulong)NumeroMagico);
    negociador.SetDeviationInPoints((ulong)DesvioMaximoPontos);
@@ -604,7 +672,7 @@ int OnInit()
       {
          diaAtual=hoje; picoDia=LerGV("PICO",0); perdasSeguidas=(int)LerGV("PERDAS",0);
          diaBloqueado=(LerGV("BLOQ",0)>0); if(diaBloqueado) motivoBloqueio="Dia encerrado (retomado apos reinicio)";
-         passoMartingale=(int)LerGV("PASSO",0);
+         passoMartingale=(int)LerGV("PASSO",0); debitoDia=LerGV("DEB",0);
       }
       else if(!ZerarMartingaleNovoDia) passoMartingale=(int)LerGV("PASSO",0);
    }
@@ -736,8 +804,8 @@ void OnTick()
          string sp="";
          if(contra && SpreadOk(sp) && ConfirmacaoGrade(c.lado))
          {
-            double v=LotePermitido(LoteNivel(niveisCiclo+1),c.vol);
-            if(v<=0) estado+=" | limite de contratos";
+            double v=LoteNoOrcamento(c.lado,LoteNivel(niveisCiclo+1),c,precoContra);
+            if(v<=0) estado+=" | limite de contratos/orcamento";
             else if(Abrir(c.lado,v,"EA14 nivel "+IntegerToString(niveisCiclo+1)))
             {
                niveisCiclo++; SalvarEstado();
@@ -765,13 +833,19 @@ void OnTick()
    if(!TendenciaOk(s)) { estado="Sinal contra a EMA"; return; }
    for(int i=PositionsTotal()-1;i>=0;i--) { ulong tk=PositionGetTicket(i); if(tk>0 && PositionSelectByTicket(tk) && PositionGetString(POSITION_SYMBOL)==_Symbol) { estado="Outra posicao no ativo"; return; } }
    loteBaseCiclo=LoteBase();
-   double v=LotePermitido(loteBaseCiclo,0);
-   if(v<=0) { estado="Lote fora do limite/minimo"; return; }
+   Cesta vazia; LerCesta(vazia);
+   MqlTick tk; if(!SymbolInfoTick(_Symbol,tk)) return;
+   double v=LoteNoOrcamento(s,loteBaseCiclo,vazia,s>0?tk.ask:tk.bid);
+   if(v<=0)
+   {
+      if(RespeitarOrcamentoDia && PerdaMaximaDia>0) BloquearDia(StringFormat("orcamento do dia esgotado (resta R$ %.2f)",OrcamentoRestante()));
+      estado="Lote fora do limite/orcamento"; return;
+   }
    if(Abrir(s,v,"EA14 nivel 1"))
    {
       niveisCiclo=1; melhorSL=0; precoPrimeiraEntrada=precoUltimaEntrada; inicioCiclo=TimeCurrent(); SalvarEstado();
       Cesta c2; LerCesta(c2); AtualizarProtecaoServidor(c2);
-      PrintFormat("EA14: %s %.0f contratos em %s (reacao, passo martingale %d)",s>0?"compra":"venda",v,DoubleToString(precoPrimeiraEntrada,_Digits),passoMartingale);
+      PrintFormat("EA14: %s %.0f contratos em %s (reacao, passo %d, debito R$ %.2f, resta no dia R$ %.2f)",s>0?"compra":"venda",v,DoubleToString(precoPrimeiraEntrada,_Digits),passoMartingale,debitoDia,OrcamentoRestante());
    }
 }
 //+------------------------------------------------------------------+
