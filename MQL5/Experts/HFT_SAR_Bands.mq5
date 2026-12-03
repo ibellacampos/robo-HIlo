@@ -22,7 +22,7 @@
 //|   (as saidas nao aparecem no video).                             |
 //| [INFERIDO] Papel das Bandas: nao deu para ver; filtro opcional.  |
 //+------------------------------------------------------------------+
-#property version     "1.00"
+#property version     "1.10"
 #property description "HFT SAR + BANDS: ordens stop a 25 pts contra o lado do SAR, stop no extremo das velas e saida pelo SAR. Recriacao a partir de video."
 #include <Trade/Trade.mqh>
 
@@ -66,7 +66,13 @@ input int    StopMinimoPontos = 100;            // Stop nunca menor que X pts (v
 input int    StopMaximoPontos = 300;            // Stop nunca maior que X pts
 input int    StopFixoPontos = 200;              // Stop fixo (modo STOP_FIXO)
 input bool   TrailingSAR = true;                // Stop acompanha o SAR quando ele vira a favor [inferido]
-input int    AlvoPontos = 0;                    // Alvo fixo (video: 0 = sem alvo)
+input int    AlvoPontos = 0;                    // Alvo fixo em pontos (video: 0 = sem alvo)
+
+input group "04B - STOP GAIN EM REAIS"
+input double AlvoReaisPosicao = 15;             // Stop gain de cada posicao em R$ (vira T/P na corretora; 0 desliga)
+input double AlvoReaisCesta = 20;               // Fecha TODAS as posicoes quando o lucro aberto somado chega a R$ X (0 desliga)
+input double ProtegerAPartirReais = 10;         // Apos o lucro aberto chegar a R$ X, ativa a trava (0 desliga)
+input double RecuoMaximoReais = 5;              // Com a trava ativa, fecha tudo se o lucro aberto recuar R$ X do pico
 
 input group "05 - HORARIO E LIMITES"
 input string HoraInicio = "09:05";              // Inicio das entradas
@@ -87,7 +93,7 @@ int minInicio=-1, minFim=-1, minZeragem=-1;
 string prefixo;
 bool testador=false, visual=false, diaParado=false;
 datetime diaAtual=0, ultimaRecolocacao=0, ultimaBarraTrailing=0, ultimaBarraPainel=0;
-double lucroDia=0, lucroTotal=0;
+double lucroDia=0, lucroTotal=0, picoAberto=0;
 string estado="Iniciando";
 
 //+------------------------------------------------------------------+
@@ -109,6 +115,12 @@ bool AmbientePermitido()
    if(testador) return PermitirNoTestador;
    if((ENUM_ACCOUNT_TRADE_MODE)AccountInfoInteger(ACCOUNT_TRADE_MODE)==ACCOUNT_TRADE_MODE_REAL) return PermitirEmContaReal;
    return PermitirEmDemo;
+}
+// R$ por ponto para 1 contrato (WIN: 0,20).
+double ValorPonto()
+{
+   double tv=SymbolInfoDouble(_Symbol,SYMBOL_TRADE_TICK_VALUE), ts=TamanhoTick();
+   return (tv>0 && ts>0?tv/ts*_Point:0);
 }
 double Indicador(const int h, const int buffer, const int shift)
 {
@@ -227,7 +239,19 @@ void GerenciarPosicoes()
       double entrada=PositionGetDouble(POSITION_PRICE_OPEN), sl=PositionGetDouble(POSITION_SL), tp=PositionGetDouble(POSITION_TP);
       double novoSL=sl, novoTP=tp;
       if(sl==0) novoSL=StopInicial(lado,entrada);
-      if(AlvoPontos>0 && tp==0) novoTP=Ajustar(entrada+lado*AlvoPontos*_Point);
+      double vol=PositionGetDouble(POSITION_VOLUME), vp=ValorPonto();
+      if(tp==0)
+      {
+         int pts=AlvoPontos;
+         if(AlvoReaisPosicao>0 && vp>0 && vol>0) pts=(int)MathCeil(AlvoReaisPosicao/(vp*vol));
+         if(pts>0)
+         {  // arredonda para longe da entrada, para o ganho nao ficar abaixo do pedido
+            double s0=TamanhoTick(), alvoTP=entrada+lado*pts*_Point;
+            novoTP=NormalizeDouble((lado>0?MathCeil(alvoTP/s0-1e-9):MathFloor(alvoTP/s0+1e-9))*s0,_Digits);
+         }
+      }
+      double lucroPos=PositionGetDouble(POSITION_PROFIT)+PositionGetDouble(POSITION_SWAP);
+      if(AlvoReaisPosicao>0 && lucroPos>=AlvoReaisPosicao) { negociador.PositionClose(tk); continue; }
       if(sar>0)
       {  // SAR do lado a favor e melhor que o stop atual
          if(lado>0 && sar<t.bid-nivel && sar>novoSL) novoSL=Ajustar(sar);
@@ -240,6 +264,23 @@ void GerenciarPosicoes()
             PrintFormat("HFT: falha ao ajustar stop de %I64u: %s",tk,negociador.ResultRetcodeDescription());
    }
    if(novaBarra) ultimaBarraTrailing=barra;
+}
+
+// Stop gain da cesta e trava de lucro (sobre o lucro aberto somado). true = fechou tudo.
+bool GerenciarCesta(const double aberto, const int nPos)
+{
+   static int nAnterior=0;
+   if(nPos!=nAnterior) { picoAberto=MathMax(0.0,aberto); nAnterior=nPos; }   // mudou a cesta: recomeca o pico
+   if(nPos==0) { picoAberto=0; return false; }
+   if(aberto>picoAberto) picoAberto=aberto;
+   string m="";
+   if(AlvoReaisCesta>0 && aberto>=AlvoReaisCesta) m=StringFormat("stop gain R$ %.2f",aberto);
+   else if(ProtegerAPartirReais>0 && RecuoMaximoReais>0 && picoAberto>=ProtegerAPartirReais && aberto<=picoAberto-RecuoMaximoReais)
+      m=StringFormat("trava de lucro (pico R$ %.2f, saiu com R$ %.2f)",picoAberto,aberto);
+   if(m=="") return false;
+   FecharPosicoes(); picoAberto=0;
+   Print("HFT: ",m); estado=m;
+   return true;
 }
 
 //+------------------------------------------------------------------+
@@ -334,6 +375,8 @@ void Painel()
    Texto("C0",14,96,"LUCRO TOTAL",rot,8);   Texto("C1",140,96,Moeda(lucroTotal),lucroTotal>=0?verde:verm,9);
    Texto("D0",14,118,"POSICOES",rot,8);     Texto("D1",140,118,IntegerToString(n)+(n==1?" aberta":" abertas"),n>0?azul:rot,9);
    bool demo=((ENUM_ACCOUNT_TRADE_MODE)AccountInfoInteger(ACCOUNT_TRADE_MODE)!=ACCOUNT_TRADE_MODE_REAL);
+   Texto("G0",14,140,"STOP GAIN",rot,8);
+   Texto("G1",140,140,StringFormat("R$ %.0f / %.0f",AlvoReaisPosicao,AlvoReaisCesta),azul,8);
    Texto("E0",14,160,"CONTA",rot,8);        Texto("E1",140,160,demo?"DEMO":"REAL",azul,8);
    Texto("F0",14,178,estado,C'200,180,110',7);
    ChartRedraw(0);
@@ -348,7 +391,7 @@ int OnInit()
    if(minInicio==-2 || minFim==-2 || minZeragem==-2) { Print("HFT: horario invalido (HH:MM ou 0)."); return INIT_PARAMETERS_INCORRECT; }
    if(SarPasso<=0 || SarMaximo<=0 || BandasPeriodo<2 || BandasDesvio<=0 || Contratos<=0 || DistanciaOrdemPontos<=0 ||
       OrdensPorSinal<1 || MaxPosicoes<1 || ReposicionarPontos<0 || ReposicionarSegundos<0 || VelasStop<1 || FolgaStopPontos<0 ||
-      StopMinimoPontos<0 || StopMaximoPontos<0 || StopFixoPontos<=0 || AlvoPontos<0 || PerdaMaximaDia<0 || GanhoMaximoDia<0)
+      StopMinimoPontos<0 || StopMaximoPontos<0 || StopFixoPontos<=0 || AlvoPontos<0 || AlvoReaisPosicao<0 || AlvoReaisCesta<0 || ProtegerAPartirReais<0 || RecuoMaximoReais<0 || PerdaMaximaDia<0 || GanhoMaximoDia<0)
    { Print("HFT: parametros invalidos."); return INIT_PARAMETERS_INCORRECT; }
    hSAR=iSAR(_Symbol,TempoGrafico,SarPasso,SarMaximo);
    hBB=iBands(_Symbol,TempoGrafico,BandasPeriodo,0,BandasDesvio,PRICE_CLOSE);
@@ -403,6 +446,7 @@ void OnTick()
       if(GanhoMaximoDia>0 && dia>=GanhoMaximoDia) { diaParado=true; estado="Meta do dia"; }
       if(diaParado) { ApagarPendentes(); FecharPosicoes(); return; }
    }
+   if(GerenciarCesta(aberto,nPos)) return;
    GerenciarPosicoes();
 
    int ini=(minInicio<0?0:minInicio), fim=(minFim<0?24*60:minFim);
