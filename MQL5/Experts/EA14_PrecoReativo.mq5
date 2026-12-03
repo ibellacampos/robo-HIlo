@@ -23,14 +23,15 @@
 //| sobre resultado realizado + aberto e criterio de otimizacao que  |
 //| premia a porcentagem de dias positivos.                          |
 //+------------------------------------------------------------------+
-#property version   "2.20"
+#property version   "2.30"
 #property description "EA14: reacao de preco com grade/martingale, saida pelo preco medio e protecoes diarias."
 #include <Trade/Trade.mqh>
 
 enum ENUM_MODO_SINAL { SINAL_REVERSAO=0,     // Reacao do preco (original)
                        SINAL_CONTINUACAO=1,  // Continuacao do movimento
                        SINAL_ROMPIMENTO=2,   // Rompimento da faixa de abertura
-                       SINAL_VWAP=3          // Recuo ate a VWAP a favor da tendencia
+                       SINAL_VWAP=3,         // Recuo ate a VWAP a favor da tendencia
+                       SINAL_FLUXO=4         // Fluxo: agressao compradora/vendedora (tick a tick)
                      };
 enum ENUM_BASE_STOP  { STOP_PRIMEIRA=0, STOP_PRECO_MEDIO=1 };
 enum ENUM_MODO_LOTE  { LOTE_MULTIPLICADOR=0,  // Fixo / multiplicador apos perda (grupo 03B)
@@ -59,6 +60,15 @@ input int    FaixaMinimaPontos = 150;           // Rompimento: ignora faixa meno
 input int    FaixaMaximaPontos = 1500;          // Rompimento: ignora faixa maior que X pontos
 input int    EntradasPorLadoDia = 1;            // Rompimento/VWAP: entradas maximas por lado no dia (0 = sem limite)
 input int    ToqueVwapPontos = 30;              // VWAP: a vela precisa chegar a X pontos da VWAP
+
+input group "02C - FLUXO (AGRESSAO)"
+input int    JanelaFluxoSegundos = 20;          // Janela de negocios analisada (segundos)
+input double VolumeMinimoFluxo = 300;           // Contratos agredidos minimos na janela
+input double DesequilibrioMinimo = 0.40;        // (compra-venda)/total minimo (0.40 = 70% x 30%)
+input int    MovimentoFluxoPontos = 15;         // Preco precisa andar X pts a favor da agressao (senao e absorcao)
+input int    EsperaEntreEntradasSegundos = 30;  // Pausa minima entre ciclos
+input int    TempoMaximoOperacaoSegundos = 90;  // Fecha se nao bater alvo/stop nesse tempo (0 desliga)
+input bool   SairNaInversaoDoFluxo = true;      // Fecha se a agressao virar forte contra a posicao
 
 input group "03 - LOTE E GRADE"
 input double Contratos = 1;                     // Contratos da 1a entrada
@@ -122,6 +132,7 @@ bool visual=false, testador=false, contaNetting=false, diaBloqueado=false, histo
 int minInicio=-1, minFim=-1, minZeragem=-1;
 datetime ultimaBarra=0, fimUltimoCiclo=0, inicioCiclo=0, diaAtual=0, ultimaBarraPainel=0;
 int minFimFaixa=-1, comprasDia=0, vendasDia=0;
+long ultimoSegundoFluxo=0; double fluxoDeseq=0, fluxoVol=0, fluxoMov=0;
 Estat eDia, eSemana, eMes, eTotal;
 int niveisCiclo=0, passoMartingale=0, perdasSeguidas=0, hEMA=INVALID_HANDLE;
 double precoUltimaEntrada=0, precoPrimeiraEntrada=0, melhorSL=0, picoDia=0, loteBaseCiclo=0, debitoDia=0;
@@ -494,11 +505,45 @@ int SinalVwap()
    return 0;
 }
 
+// Agressao dos ultimos JanelaFluxoSegundos: TICK_FLAG_BUY = comprador agrediu, TICK_FLAG_SELL = vendedor.
+bool LerFluxo()
+{
+   MqlTick ult; if(!SymbolInfoTick(_Symbol,ult)) return false;
+   long agora=ult.time_msc>0?ult.time_msc:(long)TimeCurrent()*1000;
+   if(agora/1000==ultimoSegundoFluxo) return true;      // recalcula no maximo 1x por segundo
+   ultimoSegundoFluxo=agora/1000;
+   MqlTick tk[];
+   int n=CopyTicksRange(_Symbol,tk,COPY_TICKS_TRADE,(ulong)(agora-JanelaFluxoSegundos*1000),(ulong)agora);
+   fluxoDeseq=0; fluxoVol=0; fluxoMov=0;
+   if(n<2) return false;
+   double c=0, v=0;
+   for(int i=0;i<n;i++)
+   {
+      double vol=(tk[i].volume_real>0?tk[i].volume_real:(double)tk[i].volume);
+      if((tk[i].flags&TICK_FLAG_BUY)!=0)  c+=vol;
+      if((tk[i].flags&TICK_FLAG_SELL)!=0) v+=vol;
+   }
+   fluxoVol=c+v;
+   if(fluxoVol<=0) return false;
+   fluxoDeseq=(c-v)/fluxoVol;
+   fluxoMov=(tk[n-1].last-tk[0].last)/_Point;
+   return true;
+}
+
+int SinalFluxo()
+{
+   if(!LerFluxo() || fluxoVol<VolumeMinimoFluxo) return 0;
+   if(fluxoDeseq>=DesequilibrioMinimo && fluxoMov>=MovimentoFluxoPontos) return 1;
+   if(fluxoDeseq<=-DesequilibrioMinimo && fluxoMov<=-MovimentoFluxoPontos) return -1;
+   return 0;
+}
+
 int SinalReacao();
 
 int Sinal()
 {
    int lado=0;
+   if(ModoSinal==SINAL_FLUXO) return SinalFluxo();
    if(ModoSinal==SINAL_ROMPIMENTO) lado=SinalRompimento();
    else if(ModoSinal==SINAL_VWAP) lado=SinalVwap();
    else lado=SinalReacao();
@@ -581,6 +626,11 @@ bool GerenciarSaida(const Cesta &c)
    double preco=(c.lado>0?t.bid:t.ask);
    double pts=(c.lado>0?preco-c.precoMedio:c.precoMedio-preco)/_Point;
    if(AlvoPontos>0 && pts>=AlvoPontos) { FecharTudo(StringFormat("alvo +%.0f pts",pts)); return true; }
+   if(TempoMaximoOperacaoSegundos>0 && inicioCiclo>0 && TimeCurrent()-inicioCiclo>=TempoMaximoOperacaoSegundos)
+   { FecharTudo(StringFormat("tempo maximo %.0f pts",pts)); return true; }
+   if(ModoSinal==SINAL_FLUXO && SairNaInversaoDoFluxo && LerFluxo() && fluxoVol>=VolumeMinimoFluxo &&
+      fluxoDeseq*c.lado<=-DesequilibrioMinimo && fluxoMov*c.lado<=-MovimentoFluxoPontos)
+   { FecharTudo(StringFormat("fluxo virou %.0f pts",pts)); return true; }
    if(StopFinanceiroCiclo>0 && c.lucro<=-StopFinanceiroCiclo) { FecharTudo(StringFormat("stop financeiro R$ %.2f",c.lucro)); return true; }
    if(TrailingInicioPontos>0 && pts>=TrailingInicioPontos)
    {
@@ -737,6 +787,8 @@ int OnInit()
 
    minFimFaixa=ConverterHorario(HoraFimFaixa);
    if(ModoSinal==SINAL_ROMPIMENTO && minFimFaixa<0) { Print("EA14: HoraFimFaixa invalida (HH:MM)."); return INIT_PARAMETERS_INCORRECT; }
+   if(JanelaFluxoSegundos<1 || VolumeMinimoFluxo<0 || DesequilibrioMinimo<0 || DesequilibrioMinimo>1 || EsperaEntreEntradasSegundos<0 || TempoMaximoOperacaoSegundos<0)
+   { Print("EA14: parametros do grupo 02C invalidos."); return INIT_PARAMETERS_INCORRECT; }
    if(FaixaMinimaPontos<0 || FaixaMaximaPontos<0 || EntradasPorLadoDia<0 || ToqueVwapPontos<0) { Print("EA14: parametros do grupo 02B invalidos."); return INIT_PARAMETERS_INCORRECT; }
    if(FiltrarTendencia || ModoSinal==SINAL_VWAP)
    {
@@ -898,9 +950,16 @@ void OnTick()
    }
 
    // Sem posicao: novo ciclo (uma vez por vela).
-   datetime barra=iTime(_Symbol,TempoGrafico,0);
-   if(barra==0 || barra==ultimaBarra) return;
-   ultimaBarra=barra;
+   if(ModoSinal==SINAL_FLUXO)
+   {  // fluxo: avalia a cada segundo, com pausa entre ciclos
+      if(fimUltimoCiclo>0 && TimeCurrent()-fimUltimoCiclo<EsperaEntreEntradasSegundos) { estado="Pausa entre entradas"; return; }
+   }
+   else
+   {
+      datetime barra=iTime(_Symbol,TempoGrafico,0);
+      if(barra==0 || barra==ultimaBarra) return;
+      ultimaBarra=barra;
+   }
    int agora=MinutoAtual(), ini=(minInicio<0?0:minInicio), fim=(minFim<0?24*60:minFim);
    if(!(ini<=fim?(agora>=ini && agora<fim):(agora>=ini || agora<fim))) { estado="Fora do horario"; return; }
    if(CiclosMaximosDia>0 && eDia.ciclos>=CiclosMaximosDia) { estado="Limite de ciclos do dia"; return; }
