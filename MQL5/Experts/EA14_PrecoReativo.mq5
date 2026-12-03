@@ -23,11 +23,15 @@
 //| sobre resultado realizado + aberto e criterio de otimizacao que  |
 //| premia a porcentagem de dias positivos.                          |
 //+------------------------------------------------------------------+
-#property version   "2.10"
+#property version   "2.20"
 #property description "EA14: reacao de preco com grade/martingale, saida pelo preco medio e protecoes diarias."
 #include <Trade/Trade.mqh>
 
-enum ENUM_MODO_SINAL { SINAL_REVERSAO=0, SINAL_CONTINUACAO=1 };
+enum ENUM_MODO_SINAL { SINAL_REVERSAO=0,     // Reacao do preco (original)
+                       SINAL_CONTINUACAO=1,  // Continuacao do movimento
+                       SINAL_ROMPIMENTO=2,   // Rompimento da faixa de abertura
+                       SINAL_VWAP=3          // Recuo ate a VWAP a favor da tendencia
+                     };
 enum ENUM_BASE_STOP  { STOP_PRIMEIRA=0, STOP_PRECO_MEDIO=1 };
 enum ENUM_MODO_LOTE  { LOTE_MULTIPLICADOR=0,  // Fixo / multiplicador apos perda (grupo 03B)
                        LOTE_RECUPERACAO=1,    // Recuperacao: lote para recuperar a perda do dia
@@ -48,6 +52,13 @@ input ENUM_MODO_SINAL ModoSinal = SINAL_REVERSAO; // Reversao (reacao) ou contin
 input int    JanelaVelas = 4;                   // Velas para medir o movimento
 input int    MovimentoMinimoPontos = 80;        // Movimento minimo na janela (pontos)
 input double CorpoMinimoReacao = 0.25;          // Corpo da vela de reacao / amplitude (0-1)
+
+input group "02B - ROMPIMENTO DA ABERTURA / VWAP"
+input string HoraFimFaixa = "09:30";            // Rompimento: faixa = maxima/minima do pregao ate este horario
+input int    FaixaMinimaPontos = 150;           // Rompimento: ignora faixa menor que X pontos
+input int    FaixaMaximaPontos = 1500;          // Rompimento: ignora faixa maior que X pontos
+input int    EntradasPorLadoDia = 1;            // Rompimento/VWAP: entradas maximas por lado no dia (0 = sem limite)
+input int    ToqueVwapPontos = 30;              // VWAP: a vela precisa chegar a X pontos da VWAP
 
 input group "03 - LOTE E GRADE"
 input double Contratos = 1;                     // Contratos da 1a entrada
@@ -110,6 +121,7 @@ string prefixo, estado="Iniciando", motivoBloqueio="";
 bool visual=false, testador=false, contaNetting=false, diaBloqueado=false, historicoSujo=true;
 int minInicio=-1, minFim=-1, minZeragem=-1;
 datetime ultimaBarra=0, fimUltimoCiclo=0, inicioCiclo=0, diaAtual=0, ultimaBarraPainel=0;
+int minFimFaixa=-1, comprasDia=0, vendasDia=0;
 Estat eDia, eSemana, eMes, eTotal;
 int niveisCiclo=0, passoMartingale=0, perdasSeguidas=0, hEMA=INVALID_HANDLE;
 double precoUltimaEntrada=0, precoPrimeiraEntrada=0, melhorSL=0, picoDia=0, loteBaseCiclo=0, debitoDia=0;
@@ -388,7 +400,7 @@ void VerificarNovoDia()
    datetime d=InicioDia(TimeCurrent());
    if(d==diaAtual) return;
    bool primeiro=(diaAtual==0);
-   diaAtual=d; diaBloqueado=false; motivoBloqueio=""; picoDia=0; perdasSeguidas=0; historicoSujo=true;
+   diaAtual=d; diaBloqueado=false; motivoBloqueio=""; picoDia=0; perdasSeguidas=0; historicoSujo=true; comprasDia=0; vendasDia=0;
    if(!primeiro && ZerarMartingaleNovoDia) passoMartingale=0;
    if(!primeiro) debitoDia=0;
    SalvarDia();
@@ -433,7 +445,72 @@ void FinalizarCiclo()
 
 //+------------------------------------------------------------------+
 // 1 compra, -1 venda, 0 nada (avalia velas fechadas).
+// Rompimento: faixa do pregao (velas que comecam antes de HoraFimFaixa); entra no fechamento fora dela.
+int SinalRompimento()
+{
+   if(minFimFaixa<0 || MinutoAtual()<minFimFaixa) return 0;
+   datetime fimFaixa=diaAtual+minFimFaixa*60;
+   MqlRates r[];
+   int n=CopyRates(_Symbol,TempoGrafico,diaAtual,TimeCurrent(),r);
+   if(n<3) return 0;
+   double hi=-DBL_MAX, lo=DBL_MAX; int nf=0;
+   for(int i=0;i<n-1;i++) if(r[i].time<fimFaixa) { hi=MathMax(hi,r[i].high); lo=MathMin(lo,r[i].low); nf++; }
+   if(nf==0) return 0;
+   double larg=(hi-lo)/_Point;
+   if(larg<FaixaMinimaPontos || (FaixaMaximaPontos>0 && larg>FaixaMaximaPontos)) return 0;
+   MqlRates u=r[n-2];                       // ultima vela fechada
+   if(u.time<fimFaixa) return 0;
+   if(u.close>hi) return 1;
+   if(u.close<lo) return -1;
+   return 0;
+}
+
+// VWAP do dia (volume real; sem volume real usa o de ticks).
+bool CalcularVwap(double &vwap)
+{
+   MqlRates r[];
+   int n=CopyRates(_Symbol,TempoGrafico,diaAtual,TimeCurrent(),r);
+   if(n<3) return false;
+   double pv=0, v=0;
+   for(int i=0;i<n-1;i++)
+   {
+      double vol=(r[i].real_volume>0?(double)r[i].real_volume:(double)r[i].tick_volume);
+      pv+=(r[i].high+r[i].low+r[i].close)/3.0*vol; v+=vol;
+   }
+   if(v<=0) return false;
+   vwap=pv/v; return true;
+}
+
+// VWAP: tendencia pela EMA (inclinacao) e preco do lado certo da VWAP; entra quando a vela recua ate a VWAP e fecha a favor.
+int SinalVwap()
+{
+   double vw=0; if(!CalcularVwap(vw)) return 0;
+   double e[2]; if(hEMA==INVALID_HANDLE || CopyBuffer(hEMA,0,1,2,e)!=2) return 0;   // e[0]=vela 2, e[1]=vela 1
+   MqlRates r[]; if(CopyRates(_Symbol,TempoGrafico,1,1,r)!=1) return 0;
+   MqlRates u=r[0];
+   double toque=ToqueVwapPontos*_Point;
+   if(e[1]>e[0] && u.close>vw && u.close>e[1] && u.low<=vw+toque && u.close>u.open) return 1;
+   if(e[1]<e[0] && u.close<vw && u.close<e[1] && u.high>=vw-toque && u.close<u.open) return -1;
+   return 0;
+}
+
+int SinalReacao();
+
 int Sinal()
+{
+   int lado=0;
+   if(ModoSinal==SINAL_ROMPIMENTO) lado=SinalRompimento();
+   else if(ModoSinal==SINAL_VWAP) lado=SinalVwap();
+   else lado=SinalReacao();
+   if(EntradasPorLadoDia>0 && (ModoSinal==SINAL_ROMPIMENTO || ModoSinal==SINAL_VWAP))
+   {
+      if(lado>0 && comprasDia>=EntradasPorLadoDia) return 0;
+      if(lado<0 && vendasDia>=EntradasPorLadoDia) return 0;
+   }
+   return lado;
+}
+
+int SinalReacao()
 {
    int n=MathMax(2,JanelaVelas);
    MqlRates r[];
@@ -658,7 +735,10 @@ int OnInit()
    negociador.LogLevel(LOG_LEVEL_ERRORS);
    prefixo="EA14_"+IntegerToString(NumeroMagico)+"_";
 
-   if(FiltrarTendencia)
+   minFimFaixa=ConverterHorario(HoraFimFaixa);
+   if(ModoSinal==SINAL_ROMPIMENTO && minFimFaixa<0) { Print("EA14: HoraFimFaixa invalida (HH:MM)."); return INIT_PARAMETERS_INCORRECT; }
+   if(FaixaMinimaPontos<0 || FaixaMaximaPontos<0 || EntradasPorLadoDia<0 || ToqueVwapPontos<0) { Print("EA14: parametros do grupo 02B invalidos."); return INIT_PARAMETERS_INCORRECT; }
+   if(FiltrarTendencia || ModoSinal==SINAL_VWAP)
    {
       hEMA=iMA(_Symbol,TempoGrafico,PeriodoEMA,0,MODE_EMA,PRICE_CLOSE);
       if(hEMA==INVALID_HANDLE) { Print("EA14: falha ao criar a EMA"); return INIT_FAILED; }
@@ -698,7 +778,7 @@ int OnInit()
 
    double vp=ValorPonto();
    PrintFormat("EA14 v2 iniciado (%s): %s, janela %d velas, movimento %d pts, %.0f contratos, grade %d pts x %d niveis (mult %.2f), martingale %.2f x %d passos, alvo %d, stop %d",
-               contaNetting?"NETTING":"HEDGING",ModoSinal==SINAL_REVERSAO?"reversao":"continuacao",JanelaVelas,MovimentoMinimoPontos,
+               contaNetting?"NETTING":"HEDGING",EnumToString(ModoSinal),JanelaVelas,MovimentoMinimoPontos,
                Contratos,EspacamentoGradePontos,NiveisMaximos,MultiplicadorGrade,MultiplicadorAposPerda,PassosMaximosMartingale,AlvoPontos,StopPontos);
    if(vp>0 && StopPontos>0)
    {
@@ -844,6 +924,7 @@ void OnTick()
    if(Abrir(s,v,"EA14 nivel 1"))
    {
       niveisCiclo=1; melhorSL=0; precoPrimeiraEntrada=precoUltimaEntrada; inicioCiclo=TimeCurrent(); SalvarEstado();
+      if(s>0) comprasDia++; else vendasDia++;
       Cesta c2; LerCesta(c2); AtualizarProtecaoServidor(c2);
       PrintFormat("EA14: %s %.0f contratos em %s (reacao, passo %d, debito R$ %.2f, resta no dia R$ %.2f)",s>0?"compra":"venda",v,DoubleToString(precoPrimeiraEntrada,_Digits),passoMartingale,debitoDia,OrcamentoRestante());
    }
