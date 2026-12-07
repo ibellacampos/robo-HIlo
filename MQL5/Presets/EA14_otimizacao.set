@@ -1,0 +1,75 @@
+; EA14 v2.31 - OTIMIZACAO (algoritmo genetico, criterio Custom max, forward 1/3, ticks reais)
+; 01 - GERAL
+NumeroMagico=14||14||0||14||N
+PermitirNoTestador=true||true||0||true||N
+PermitirEmDemo=true||true||0||true||N
+PermitirEmContaReal=true||true||0||true||N
+TempoGrafico=1||1||0||1||N
+PermitirCompras=true||true||0||true||N
+PermitirVendas=true||true||0||true||N
+; 02 - SINAL: PRECO REATIVO
+ModoSinal=0||0||1||2||Y
+JanelaVelas=10||10||0||10||N
+MovimentoMinimoPontos=250||150||50||350||Y
+CorpoMinimoReacao=0.5||0.5||0||0.5||N
+VelasMaximasDesdeExtremo=2||0||1||3||Y
+; 02B - ROMPIMENTO DA ABERTURA / VWAP (so usados com ModoSinal 2 ou 3)
+HoraFimFaixa=09:30
+FaixaMinimaPontos=150||150||0||150||N
+FaixaMaximaPontos=1500||1500||0||1500||N
+EntradasPorLadoDia=1||1||0||1||N
+ToqueVwapPontos=30||30||0||30||N
+; 02C - FLUXO (so usado com ModoSinal 4; TempoMaximo vale para todos os modos -> 0)
+JanelaFluxoSegundos=20||20||0||20||N
+VolumeMinimoFluxo=300||300||0||300||N
+DesequilibrioMinimo=0.40||0.40||0||0.40||N
+MovimentoFluxoPontos=15||15||0||15||N
+EsperaEntreEntradasSegundos=30||30||0||30||N
+TempoMaximoOperacaoSegundos=0||0||0||0||N
+SairNaInversaoDoFluxo=true||true||0||true||N
+; 03 - LOTE E GRADE  (grade desligada: nao aumentar mao contra a posicao)
+Contratos=1.0||1.0||0||1.0||N
+EspacamentoGradePontos=70||70||0||70||N
+NiveisMaximos=1||1||0||1||N
+MultiplicadorGrade=1.0||1.0||0||1.0||N
+; 03B - MARTINGALE ENTRE CICLOS (desligado)
+MultiplicadorAposPerda=1.0||1.0||0||1.0||N
+PassosMaximosMartingale=0||0||0||0||N
+ZerarMartingaleNovoDia=true||true||0||true||N
+; 03C - GERENCIAMENTO DE LOTE E ORCAMENTO DO DIA
+ModoLote=0||0||0||0||N
+LoteMaximo=1||1||0||1||N
+DegrauAntiMartingale=100||100||0||100||N
+RespeitarOrcamentoDia=true||true||0||true||N
+MargemEscorregamentoPontos=10||10||0||10||N
+; 04 - SAIDA (pontos)
+AlvoPontos=300||150||50||400||Y
+StopPontos=120||80||20||200||Y
+BaseStop=1||1||0||1||N
+TrailingInicioPontos=120||0||100||300||Y
+TrailingDistanciaPontos=100||40||30||100||Y
+ProtecaoNaCorretora=true||true||0||true||N
+; 05 - HORARIO E LIMITES
+HoraInicio=09:15
+HoraFim=16:30
+HoraZeragem=17:45
+CiclosMaximosDia=0||0||0||0||N
+PerdaMaximaDia=100.0||100.0||0||100.0||N
+GanhoMaximoDia=0.0||0.0||0||0.0||N
+PerdasSeguidasMaximas=3||3||0||3||N
+EsperaAposCicloVelas=2||2||0||2||N
+DesvioMaximoPontos=20||20||0||20||N
+; 05B - PROTECAO FINANCEIRA E FILTROS
+StopFinanceiroCiclo=0||0||0||0||N
+LimiteContratosTotal=1||1||0||1||N
+AtivarProtecaoDia=80||80||0||80||N
+RecuoMaximoDia=40||40||0||40||N
+ConfirmarGrade=true||true||0||true||N
+FiltrarTendencia=false||false||0||true||Y
+PeriodoEMA=200||200||0||200||N
+SpreadMaximoPontos=10||10||0||10||N
+; 06 - VISUAL
+ExibirPainel=true||true||0||true||N
+DesenharNiveis=true||true||0||true||N
+PainelX=10||10||0||10||N
+PainelY=25||25||0||25||N
