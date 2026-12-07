@@ -1,4 +1,4 @@
-; EA14 v2.30 - preset "perde pouco, ganha muito" (WIN, M1)
+; EA14 v2.31 - preset "perde pouco, ganha muito" (WIN, M1)
 ; Todos os parametros estao listados: nada fica no valor padrao escondido.
 ; Risco por operacao (1 contrato): stop 120 pts = ~R$ 24 | alvo 300 pts = ~R$ 60
 ; Empata acertando ~29% dos ciclos (antes: precisava ~75% com stop 300 x alvo 100).
@@ -15,6 +15,7 @@ ModoSinal=0
 JanelaVelas=10
 MovimentoMinimoPontos=250
 CorpoMinimoReacao=0.5
+VelasMaximasDesdeExtremo=2
 ; 02B - ROMPIMENTO DA ABERTURA / VWAP (so usados com ModoSinal 2 ou 3)
 HoraFimFaixa=09:30
 FaixaMinimaPontos=150
