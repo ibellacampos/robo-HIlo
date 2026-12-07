@@ -18,8 +18,10 @@
 //|                                                                  |
 //| v1.10: painel de operacoes (lucro aberto/dia/semana/mes/total,   |
 //| acertos, posicao, ordem pendente, estado) e botoes Zerar/Pausar. |
+//| v1.11: spread calculado mesmo quando o tick vem sem bid/ask      |
+//| (usa last, spread do simbolo ou da vela); Max_Spread=0 desliga.  |
 //+------------------------------------------------------------------+
-#property version   "1.10"
+#property version   "1.11"
 #property description "Recriacao para estudo do HFT TRADE V1: ordens stop perto do preco, renovadas a cada X s, saida no primeiro lucro."
 #include <Trade/Trade.mqh>
 
@@ -30,7 +32,7 @@ enum ENUM_DIRECAO { DIR_AMBOS=0,       // Buy stop e sell stop juntos (o que exe
 
 input group "01 - GERAL"
 input double Lots = 1;                         // Contratos
-input int    Max_Spread = 20;                  // Spread maximo (pontos)
+input int    Max_Spread = 20;                  // Spread maximo (pontos, 0 desliga)
 input long   Magic = 66523;                    // Numero magico
 input bool   PermitirEmContaReal = false;      // Operar em conta real (bloqueado por padrao)
 
@@ -76,6 +78,32 @@ double Ajustar(double p){ double s=Tick(); return NormalizeDouble(MathRound(p/s)
 datetime InicioDia(datetime t){ MqlDateTime d; TimeToStruct(t,d); d.hour=0; d.min=0; d.sec=0; return StructToTime(d); }
 datetime InicioMes(datetime t){ MqlDateTime d; TimeToStruct(t,d); d.day=1; d.hour=0; d.min=0; d.sec=0; return StructToTime(d); }
 datetime InicioSemana(datetime t){ MqlDateTime d; TimeToStruct(t,d); return InicioDia(t)-(datetime)(d.day_of_week*86400); }
+
+// Le o tick e corrige bid/ask: na B3 (e no testador) o tick pode vir so com o "last",
+// com bid/ask zerados ou iguais. Nesse caso usa o last como base.
+bool LerTick(MqlTick &t)
+{
+   if(!SymbolInfoTick(_Symbol,t)) return false;
+   double last=(t.last>0?t.last:SymbolInfoDouble(_Symbol,SYMBOL_LAST));
+   if(t.bid<=0 && t.ask<=0) { if(last<=0) return false; t.bid=last; t.ask=last; }
+   else if(t.bid<=0) t.bid=t.ask;
+   else if(t.ask<=0) t.ask=t.bid;
+   if(t.ask<t.bid) { double x=t.ask; t.ask=t.bid; t.bid=x; }
+   return true;
+}
+// Spread em pontos. Se o tick nao traz bid/ask diferentes, usa o spread informado pela
+// corretora (SYMBOL_SPREAD) e, no testador, o spread gravado na vela de M1.
+// fonte: "book", "simbolo", "vela" ou "sem dado".
+double SpreadPontos(const MqlTick &t, string &fonte)
+{
+   double sp=(t.ask-t.bid)/_Point;
+   if(sp>0) { fonte="book"; return sp; }
+   long s=SymbolInfoInteger(_Symbol,SYMBOL_SPREAD);
+   if(s>0) { fonte="simbolo"; return (double)s; }
+   int v=iSpread(_Symbol,PERIOD_M1,0); if(v<=0) v=iSpread(_Symbol,PERIOD_M1,1);
+   if(v>0) { fonte="vela"; return (double)v; }
+   fonte="sem dado"; return 0;
+}
 
 bool MinhaPos(ulong &tk)
 {
@@ -202,14 +230,16 @@ void Painel()
    ObjectSetInteger(0,bg,OBJPROP_XSIZE,L); ObjectSetInteger(0,bg,OBJPROP_YSIZE,A);
 
    color tit=C'90,200,255', rot=C'150,155,165', br=C'235,235,235', verde=C'80,220,120', verm=C'240,90,90', amar=C'235,200,90';
-   MqlTick t; SymbolInfoTick(_Symbol,t);
+   MqlTick t; LerTick(t);
+   string fonteSp=""; double sp=SpreadPontos(t,fonteSp);
 
    // Cabecalho
    string dir=(Direcao==DIR_AMBOS?"AMBOS":(Direcao==DIR_SAR?"SAR":"SAR + BANDS"));
    Texto("T0",10,8,"HFT RECRIADO",tit,11);
    Texto("T1",10,28,StringFormat("%s | %s | %s",dir,StringSubstr(EnumToString(TempoIndicadores),7),_Symbol),rot,8);
    Texto("T2",160,8,TimeToString(TimeCurrent(),TIME_SECONDS),br,9);
-   Texto("T3",160,28,StringFormat("Spread %.0f pts",(t.ask-t.bid)/_Point),rot,8);
+   Texto("T3",160,28,fonteSp=="sem dado"?"Spread: sem dado":StringFormat("Spread %.0f pts (%s)",sp,fonteSp),
+         (Max_Spread>0 && sp>Max_Spread)?verm:rot,8);
 
    // Posicao
    ulong pos=0; double lucroAberto=0, pts=0, vol=0, abertura=0; string lado="-";
@@ -334,7 +364,7 @@ void OnTick()
    datetime hoje=InicioDia(TimeCurrent());
    if(hoje!=diaAtual) { diaAtual=hoje; diaBloqueado=false; histSujo=true; }
 
-   MqlTick t; if(!SymbolInfoTick(_Symbol,t)) return;
+   MqlTick t; if(!LerTick(t)) { estado="Sem preco"; return; }
    ulong pos=0; bool temPos=MinhaPos(pos);
 
    if(Agora()>=minZer) { if(temPos) trade.PositionClose(pos); LimparPendentes(false); estado="Horario de zeragem"; return; }
@@ -358,7 +388,8 @@ void OnTick()
    if(Agora()<minIni || Agora()>=minFim) { LimparPendentes(false); estado="Fora do horario"; return; }
 
    if(LimparPendentes(true)>0) { estado="Ordem aguardando execucao"; return; }
-   if((t.ask-t.bid)/_Point>Max_Spread) { estado=StringFormat("Spread alto (%.0f pts)",(t.ask-t.bid)/_Point); return; }
+   string fonteSp=""; double sp=SpreadPontos(t,fonteSp);
+   if(Max_Spread>0 && sp>Max_Spread) { estado=StringFormat("Spread alto (%.0f pts)",sp); return; }
 
    int lado=LadoPermitido(t);
    if(lado==0) { estado="Sem direcao (SAR/Bandas)"; return; }
