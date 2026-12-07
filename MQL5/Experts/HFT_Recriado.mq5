@@ -15,8 +15,11 @@
 //| bem alem dela, e o robo fecha no mesmo tick com o "lucro" do     |
 //| salto. No mercado real (ou em "Cada tick baseado em ticks reais")|
 //| esse lucro nao existe. Teste SEMPRE com ticks reais.             |
+//|                                                                  |
+//| v1.10: painel de operacoes (lucro aberto/dia/semana/mes/total,   |
+//| acertos, posicao, ordem pendente, estado) e botoes Zerar/Pausar. |
 //+------------------------------------------------------------------+
-#property version   "1.00"
+#property version   "1.10"
 #property description "Recriacao para estudo do HFT TRADE V1: ordens stop perto do preco, renovadas a cada X s, saida no primeiro lucro."
 #include <Trade/Trade.mqh>
 
@@ -51,15 +54,28 @@ input string HoraFim = "17:30";                // Fim das entradas
 input string HoraZeragem = "18:00";            // Zeragem
 input double PerdaMaximaDia = 200;             // Para no dia ao perder R$ X (0 desliga)
 
+input group "05 - PAINEL"
+input bool   ExibirPainel = true;              // Exibir painel de operacoes
+input int    PainelX = 10;                     // Posicao horizontal
+input int    PainelY = 25;                     // Posicao vertical
+
+struct Estat { int ops; int acertos; double lucro; };
+
 CTrade trade;
 int hSAR=INVALID_HANDLE, hBB=INVALID_HANDLE;
 int minIni, minFim, minZer;
-datetime diaAtual=0; bool diaBloqueado=false;
+datetime diaAtual=0, ultimoPainel=0;
+bool diaBloqueado=false, pausado=false, visual=false, testador=false, histSujo=true;
+string prefixo, estado="Iniciando";
+Estat eDia, eSemana, eMes, eTotal;
 
 int Min(string t){ string p[]; if(StringSplit(t,':',p)!=2) return -1; return (int)StringToInteger(p[0])*60+(int)StringToInteger(p[1]); }
 int Agora(){ MqlDateTime d; TimeToStruct(TimeCurrent(),d); return d.hour*60+d.min; }
 double Tick(){ double s=SymbolInfoDouble(_Symbol,SYMBOL_TRADE_TICK_SIZE); return s>0?s:_Point; }
 double Ajustar(double p){ double s=Tick(); return NormalizeDouble(MathRound(p/s)*s,_Digits); }
+datetime InicioDia(datetime t){ MqlDateTime d; TimeToStruct(t,d); d.hour=0; d.min=0; d.sec=0; return StructToTime(d); }
+datetime InicioMes(datetime t){ MqlDateTime d; TimeToStruct(t,d); d.day=1; d.hour=0; d.min=0; d.sec=0; return StructToTime(d); }
+datetime InicioSemana(datetime t){ MqlDateTime d; TimeToStruct(t,d); return InicioDia(t)-(datetime)(d.day_of_week*86400); }
 
 bool MinhaPos(ulong &tk)
 {
@@ -86,18 +102,163 @@ int LimparPendentes(bool somenteVencidas)
    return restam;
 }
 
-double ResultadoDia()
+// Le a ordem pendente do robo (para o painel). false = nenhuma.
+bool OrdemPendente(string &tipo, double &preco, int &segundos)
 {
-   double r=0;
-   if(HistorySelect(diaAtual,TimeCurrent()+60))
-      for(int i=HistoryDealsTotal()-1;i>=0;i--)
-      {
-         ulong d=HistoryDealGetTicket(i);
-         if(HistoryDealGetString(d,DEAL_SYMBOL)!=_Symbol || HistoryDealGetInteger(d,DEAL_MAGIC)!=Magic) continue;
-         r+=HistoryDealGetDouble(d,DEAL_PROFIT)+HistoryDealGetDouble(d,DEAL_COMMISSION)+HistoryDealGetDouble(d,DEAL_FEE);
-      }
-   return r;
+   for(int i=OrdersTotal()-1;i>=0;i--)
+   {
+      ulong t=OrderGetTicket(i);
+      if(t==0 || OrderGetString(ORDER_SYMBOL)!=_Symbol || OrderGetInteger(ORDER_MAGIC)!=Magic) continue;
+      ENUM_ORDER_TYPE ot=(ENUM_ORDER_TYPE)OrderGetInteger(ORDER_TYPE);
+      tipo=(ot==ORDER_TYPE_BUY_STOP?"Buy stop":(ot==ORDER_TYPE_SELL_STOP?"Sell stop":EnumToString(ot)));
+      preco=OrderGetDouble(ORDER_PRICE_OPEN);
+      segundos=(int)MathMax(0,ValidadeOrdemSegundos-(TimeCurrent()-(datetime)OrderGetInteger(ORDER_TIME_SETUP)));
+      return true;
+   }
+   return false;
 }
+
+//+------------------------------------------------------------------+
+// Estatisticas (dia/semana/mes/total). So relidas quando ha negocio novo.
+void Somar(Estat &e, double r){ e.ops++; if(r>0) e.acertos++; e.lucro+=r; }
+void AtualizarEstat()
+{
+   if(!histSujo) return;
+   histSujo=false;
+   ZeroMemory(eDia); ZeroMemory(eSemana); ZeroMemory(eMes); ZeroMemory(eTotal);
+   datetime agora=TimeCurrent(), hoje=InicioDia(agora), sem=InicioSemana(agora), mes=InicioMes(agora);
+   // No testador sem visualizacao so o dia interessa (para a perda maxima): evita varrer todo o historico.
+   datetime desde=(testador && !visual?hoje:0);
+   if(!HistorySelect(desde,agora+60)) return;
+   int n=HistoryDealsTotal();
+   for(int i=0;i<n;i++)
+   {
+      ulong d=HistoryDealGetTicket(i);
+      if(d==0 || HistoryDealGetString(d,DEAL_SYMBOL)!=_Symbol || HistoryDealGetInteger(d,DEAL_MAGIC)!=Magic) continue;
+      long tp=HistoryDealGetInteger(d,DEAL_TYPE);
+      if(tp!=DEAL_TYPE_BUY && tp!=DEAL_TYPE_SELL) continue;
+      double r=HistoryDealGetDouble(d,DEAL_PROFIT)+HistoryDealGetDouble(d,DEAL_COMMISSION)+HistoryDealGetDouble(d,DEAL_FEE)+HistoryDealGetDouble(d,DEAL_SWAP);
+      datetime t=(datetime)HistoryDealGetInteger(d,DEAL_TIME);
+      bool saida=(HistoryDealGetInteger(d,DEAL_ENTRY)!=DEAL_ENTRY_IN);
+      if(!saida) { eTotal.lucro+=r; if(t>=mes) eMes.lucro+=r; if(t>=sem) eSemana.lucro+=r; if(t>=hoje) eDia.lucro+=r; continue; } // custos da entrada
+      Somar(eTotal,r); if(t>=mes) Somar(eMes,r); if(t>=sem) Somar(eSemana,r); if(t>=hoje) Somar(eDia,r);
+   }
+}
+
+//+------------------------------------------------------------------+
+// Painel
+void Texto(string id, int x, int y, string s, color cor, int tam=8)
+{
+   string nome=prefixo+id;
+   if(ObjectFind(0,nome)<0)
+   {
+      ObjectCreate(0,nome,OBJ_LABEL,0,0,0);
+      ObjectSetInteger(0,nome,OBJPROP_CORNER,CORNER_LEFT_UPPER);
+      ObjectSetString(0,nome,OBJPROP_FONT,"Consolas");
+      ObjectSetInteger(0,nome,OBJPROP_SELECTABLE,false);
+      ObjectSetInteger(0,nome,OBJPROP_HIDDEN,true);
+   }
+   ObjectSetInteger(0,nome,OBJPROP_XDISTANCE,PainelX+x); ObjectSetInteger(0,nome,OBJPROP_YDISTANCE,PainelY+y);
+   ObjectSetInteger(0,nome,OBJPROP_FONTSIZE,tam); ObjectSetInteger(0,nome,OBJPROP_COLOR,cor);
+   ObjectSetString(0,nome,OBJPROP_TEXT,s);
+}
+
+void Botao(string id, int x, int y, int w, string s, color fundo, color cor)
+{
+   string nome=prefixo+id;
+   if(ObjectFind(0,nome)<0)
+   {
+      ObjectCreate(0,nome,OBJ_BUTTON,0,0,0);
+      ObjectSetInteger(0,nome,OBJPROP_CORNER,CORNER_LEFT_UPPER);
+      ObjectSetInteger(0,nome,OBJPROP_HIDDEN,true);
+      ObjectSetInteger(0,nome,OBJPROP_FONTSIZE,8);
+   }
+   ObjectSetInteger(0,nome,OBJPROP_XDISTANCE,PainelX+x); ObjectSetInteger(0,nome,OBJPROP_YDISTANCE,PainelY+y);
+   ObjectSetInteger(0,nome,OBJPROP_XSIZE,w); ObjectSetInteger(0,nome,OBJPROP_YSIZE,20);
+   ObjectSetString(0,nome,OBJPROP_TEXT,s);
+   ObjectSetInteger(0,nome,OBJPROP_BGCOLOR,fundo); ObjectSetInteger(0,nome,OBJPROP_COLOR,cor);
+}
+
+string Ef(const Estat &e){ return StringFormat("%d/%d (%s)",e.acertos,e.ops,e.ops>0?IntegerToString((int)MathRound(100.0*e.acertos/e.ops))+"%":"-"); }
+string Rs(double v){ return (v>=0?"+":"")+DoubleToString(v,2); }
+
+void Painel()
+{
+   if(!visual || !ExibirPainel) return;
+   AtualizarEstat();
+   const int L=290, A=318;
+   string bg=prefixo+"BG";
+   if(ObjectFind(0,bg)<0)
+   {
+      ObjectCreate(0,bg,OBJ_RECTANGLE_LABEL,0,0,0);
+      ObjectSetInteger(0,bg,OBJPROP_CORNER,CORNER_LEFT_UPPER);
+      ObjectSetInteger(0,bg,OBJPROP_BGCOLOR,C'30,32,36');
+      ObjectSetInteger(0,bg,OBJPROP_BORDER_TYPE,BORDER_FLAT);
+      ObjectSetInteger(0,bg,OBJPROP_COLOR,C'70,75,85');
+      ObjectSetInteger(0,bg,OBJPROP_SELECTABLE,false);
+      ObjectSetInteger(0,bg,OBJPROP_HIDDEN,true);
+   }
+   ObjectSetInteger(0,bg,OBJPROP_XDISTANCE,PainelX); ObjectSetInteger(0,bg,OBJPROP_YDISTANCE,PainelY);
+   ObjectSetInteger(0,bg,OBJPROP_XSIZE,L); ObjectSetInteger(0,bg,OBJPROP_YSIZE,A);
+
+   color tit=C'90,200,255', rot=C'150,155,165', br=C'235,235,235', verde=C'80,220,120', verm=C'240,90,90', amar=C'235,200,90';
+   MqlTick t; SymbolInfoTick(_Symbol,t);
+
+   // Cabecalho
+   string dir=(Direcao==DIR_AMBOS?"AMBOS":(Direcao==DIR_SAR?"SAR":"SAR + BANDS"));
+   Texto("T0",10,8,"HFT RECRIADO",tit,11);
+   Texto("T1",10,28,StringFormat("%s | %s | %s",dir,StringSubstr(EnumToString(TempoIndicadores),7),_Symbol),rot,8);
+   Texto("T2",160,8,TimeToString(TimeCurrent(),TIME_SECONDS),br,9);
+   Texto("T3",160,28,StringFormat("Spread %.0f pts",(t.ask-t.bid)/_Point),rot,8);
+
+   // Posicao
+   ulong pos=0; double lucroAberto=0, pts=0, vol=0, abertura=0; string lado="-";
+   if(MinhaPos(pos) && PositionSelectByTicket(pos))
+   {
+      bool compra=(PositionGetInteger(POSITION_TYPE)==POSITION_TYPE_BUY);
+      lado=(compra?"Comprado":"Vendido"); vol=PositionGetDouble(POSITION_VOLUME);
+      abertura=PositionGetDouble(POSITION_PRICE_OPEN);
+      lucroAberto=PositionGetDouble(POSITION_PROFIT);
+      pts=(compra?t.bid-abertura:abertura-t.ask)/_Point;
+   }
+   Texto("P0",10,52,"Operacao atual",rot);
+   Texto("P1",150,52,lado=="-"?"sem posicao":StringFormat("%s (%+.0f pts)",Rs(lucroAberto),pts),lucroAberto>=0?verde:verm,9);
+   double dia=eDia.lucro+lucroAberto;
+   Texto("P2",10,68,"Dia (com aberta)",rot);  Texto("P3",150,68,Rs(dia),dia>=0?verde:verm,9);
+   Texto("P4",10,84,"Lucro total",rot);       Texto("P5",150,84,Rs(eTotal.lucro),eTotal.lucro>=0?verde:verm,9);
+
+   // Resultados
+   Texto("R0",10,108,"Periodo",rot); Texto("R1",80,108,"Acertos",rot); Texto("R2",190,108,"Resultado",rot);
+   string nomes[4]={"Dia","Semana","Mes","Total"};
+   Estat es[4]; es[0]=eDia; es[1]=eSemana; es[2]=eMes; es[3]=eTotal;
+   for(int i=0;i<4;i++)
+   {
+      int y=124+i*15;
+      Texto("N"+IntegerToString(i),10,y,nomes[i],br,8);
+      Texto("E"+IntegerToString(i),80,y,Ef(es[i]),br,8);
+      Texto("F"+IntegerToString(i),190,y,Rs(es[i].lucro),es[i].lucro>=0?verde:verm,8);
+   }
+
+   // Posicao e ordem
+   Texto("S0",10,190,"Posicao",rot);
+   Texto("S1",80,190,lado=="-"?"0 abertas":StringFormat("%s %.0f @ %s (%+.0f pts)",lado,vol,DoubleToString(abertura,_Digits),pts),
+         lado=="-"?br:(pts>=0?verde:verm),8);
+   string ot=""; double op=0; int seg=0;
+   Texto("S2",10,206,"Ordem",rot);
+   Texto("S3",80,206,OrdemPendente(ot,op,seg)?StringFormat("%s @ %s (%ds)",ot,DoubleToString(op,_Digits),seg):"nenhuma",br,8);
+   Texto("S4",10,222,"Conta",rot);
+   bool real=(AccountInfoInteger(ACCOUNT_TRADE_MODE)==ACCOUNT_TRADE_MODE_REAL);
+   Texto("S5",80,222,(testador?"TESTADOR":(real?"REAL":"DEMO"))+StringFormat(" | saldo %.2f",AccountInfoDouble(ACCOUNT_BALANCE)),real?amar:br,8);
+
+   // Estado e botoes
+   Texto("S6",10,242,"Estado: "+(pausado?"PAUSADO pelo botao":estado),pausado?amar:C'230,210,120',8);
+   Botao("ZERAR",10,266,130,"Zerar tudo",C'200,70,70',clrWhite);
+   Botao("PAUSAR",150,266,130,pausado?"Retomar":"Pausar",pausado?C'80,170,90':C'90,100,120',clrWhite);
+   Texto("S7",10,294,"Teste so vale com ticks reais",rot,7);
+   ChartRedraw(0);
+}
+
+void LimparObjetos(){ for(int i=ObjectsTotal(0,0,-1)-1;i>=0;i--){ string n=ObjectName(0,i,0,-1); if(StringFind(n,prefixo)==0) ObjectDelete(0,n); } }
 
 // 1 = so compra, -1 = so venda, 2 = os dois lados, 0 = nada
 int LadoPermitido(const MqlTick &t)
@@ -114,8 +275,12 @@ int LadoPermitido(const MqlTick &t)
    return lado;
 }
 
+//+------------------------------------------------------------------+
 int OnInit()
 {
+   testador=(bool)MQLInfoInteger(MQL_TESTER);
+   visual=(!testador || MQLInfoInteger(MQL_VISUAL_MODE));
+   prefixo="HFTR_"+IntegerToString(Magic)+"_";
    minIni=Min(HoraInicio); minFim=Min(HoraFim); minZer=Min(HoraZeragem);
    if(minIni<0 || minFim<0 || minZer<0 || DistanciaOrdemPontos<=0 || ValidadeOrdemSegundos<1 || Lots<=0) return INIT_PARAMETERS_INCORRECT;
    hSAR=iSAR(_Symbol,TempoIndicadores,SarPasso,SarMaximo);
@@ -124,23 +289,55 @@ int OnInit()
    trade.SetExpertMagicNumber((ulong)Magic);
    trade.SetTypeFillingBySymbol(_Symbol);
    trade.LogLevel(LOG_LEVEL_ERRORS);
-   if(MQLInfoInteger(MQL_TESTER))
+   if(testador)
       Print("HFT_Recriado: confira a Modelagem. Com 'OHLC de 1 minuto' o resultado e irreal; use 'Cada tick baseado em ticks reais'.");
+   if(visual)
+   {
+      if(!testador) EventSetTimer(1);   // fora do testador o painel atualiza a cada segundo
+      estado="Aguardando";
+      Painel();
+   }
    return INIT_SUCCEEDED;
 }
-void OnDeinit(const int r){ IndicatorRelease(hSAR); IndicatorRelease(hBB); }
+void OnDeinit(const int r)
+{
+   IndicatorRelease(hSAR); IndicatorRelease(hBB);
+   if(visual) { if(!testador) EventKillTimer(); LimparObjetos(); ChartRedraw(0); }
+}
+void OnTimer(){ Painel(); }
+void OnTradeTransaction(const MqlTradeTransaction &tr,const MqlTradeRequest &rq,const MqlTradeResult &rs){ if(tr.type==TRADE_TRANSACTION_DEAL_ADD) histSujo=true; }
+void OnChartEvent(const int id,const long &l,const double &d,const string &s)
+{
+   if(id!=CHARTEVENT_OBJECT_CLICK) return;
+   if(s==prefixo+"ZERAR")
+   {
+      ObjectSetInteger(0,s,OBJPROP_STATE,false);
+      ulong pos=0; if(MinhaPos(pos)) trade.PositionClose(pos);
+      LimparPendentes(false);
+      estado="Zerado pelo botao"; Print("HFT_Recriado: zerado pelo botao");
+   }
+   else if(s==prefixo+"PAUSAR")
+   {
+      ObjectSetInteger(0,s,OBJPROP_STATE,false);
+      pausado=!pausado;
+      if(pausado) LimparPendentes(false);   // pausa: cancela ordens, mantem a posicao (saida continua funcionando)
+      Print("HFT_Recriado: ",pausado?"pausado":"retomado");
+   }
+   Painel();
+}
 
+//+------------------------------------------------------------------+
 void OnTick()
 {
-   if(!MQLInfoInteger(MQL_TESTER) && AccountInfoInteger(ACCOUNT_TRADE_MODE)==ACCOUNT_TRADE_MODE_REAL && !PermitirEmContaReal) return;
-   MqlDateTime dt; TimeToStruct(TimeCurrent(),dt); dt.hour=0; dt.min=0; dt.sec=0;
-   datetime hoje=StructToTime(dt);
-   if(hoje!=diaAtual) { diaAtual=hoje; diaBloqueado=false; }
+   if(visual && testador && TimeCurrent()!=ultimoPainel) { ultimoPainel=TimeCurrent(); Painel(); }
+   if(!testador && AccountInfoInteger(ACCOUNT_TRADE_MODE)==ACCOUNT_TRADE_MODE_REAL && !PermitirEmContaReal) { estado="Bloqueado em conta real"; return; }
+   datetime hoje=InicioDia(TimeCurrent());
+   if(hoje!=diaAtual) { diaAtual=hoje; diaBloqueado=false; histSujo=true; }
 
    MqlTick t; if(!SymbolInfoTick(_Symbol,t)) return;
    ulong pos=0; bool temPos=MinhaPos(pos);
 
-   if(Agora()>=minZer) { if(temPos) trade.PositionClose(pos); LimparPendentes(false); return; }
+   if(Agora()>=minZer) { if(temPos) trade.PositionClose(pos); LimparPendentes(false); estado="Horario de zeragem"; return; }
 
    if(temPos)
    {
@@ -149,18 +346,22 @@ void OnTick()
       bool compra=(PositionGetInteger(POSITION_TYPE)==POSITION_TYPE_BUY);
       double abertura=PositionGetDouble(POSITION_PRICE_OPEN);
       double pts=(compra?t.bid-abertura:abertura-t.ask)/_Point;
+      estado=StringFormat("%s, aguardando +%d pts",compra?"Comprado":"Vendido",LucroMinimoPontos);
       if(pts>=LucroMinimoPontos) trade.PositionClose(pos);
       return;
    }
 
-   if(PerdaMaximaDia>0 && !diaBloqueado && ResultadoDia()<=-PerdaMaximaDia) { diaBloqueado=true; Print("HFT_Recriado: perda maxima do dia"); }
-   if(diaBloqueado || Agora()<minIni || Agora()>=minFim) { LimparPendentes(false); return; }
+   AtualizarEstat();
+   if(PerdaMaximaDia>0 && !diaBloqueado && eDia.lucro<=-PerdaMaximaDia) { diaBloqueado=true; Print("HFT_Recriado: perda maxima do dia"); }
+   if(diaBloqueado) { LimparPendentes(false); estado=StringFormat("Dia encerrado (perda R$ %.2f)",eDia.lucro); return; }
+   if(pausado) { estado="Pausado"; return; }
+   if(Agora()<minIni || Agora()>=minFim) { LimparPendentes(false); estado="Fora do horario"; return; }
 
-   if(LimparPendentes(true)>0) return;               // ainda ha ordem valida aguardando
-   if((t.ask-t.bid)/_Point>Max_Spread) return;
+   if(LimparPendentes(true)>0) { estado="Ordem aguardando execucao"; return; }
+   if((t.ask-t.bid)/_Point>Max_Spread) { estado=StringFormat("Spread alto (%.0f pts)",(t.ask-t.bid)/_Point); return; }
 
    int lado=LadoPermitido(t);
-   if(lado==0) return;
+   if(lado==0) { estado="Sem direcao (SAR/Bandas)"; return; }
    double d=DistanciaOrdemPontos*_Point, s=StopPontos*_Point;
    if(lado==1 || lado==2)
    {
@@ -172,5 +373,6 @@ void OnTick()
       double p=Ajustar(t.bid-d);
       trade.SellStop(Lots,p,_Symbol,StopPontos>0?Ajustar(p+s):0,0,ORDER_TIME_GTC,0,"HFT recriado");
    }
+   estado="Ordem enviada";
 }
 //+------------------------------------------------------------------+
