@@ -1,0 +1,77 @@
+; EA14 v2.30 - preset "perde pouco, ganha muito" (WIN, M1)
+; Todos os parametros estao listados: nada fica no valor padrao escondido.
+; Risco por operacao (1 contrato): stop 120 pts = ~R$ 24 | alvo 300 pts = ~R$ 60
+; Empata acertando ~29% dos ciclos (antes: precisava ~75% com stop 300 x alvo 100).
+; 01 - GERAL
+NumeroMagico=14
+PermitirNoTestador=true
+PermitirEmDemo=true
+PermitirEmContaReal=true
+TempoGrafico=1
+PermitirCompras=true
+PermitirVendas=true
+; 02 - SINAL: PRECO REATIVO
+ModoSinal=0
+JanelaVelas=10
+MovimentoMinimoPontos=250
+CorpoMinimoReacao=0.5
+; 02B - ROMPIMENTO DA ABERTURA / VWAP (so usados com ModoSinal 2 ou 3)
+HoraFimFaixa=09:30
+FaixaMinimaPontos=150
+FaixaMaximaPontos=1500
+EntradasPorLadoDia=1
+ToqueVwapPontos=30
+; 02C - FLUXO (so usado com ModoSinal 4; TempoMaximo vale para todos os modos -> 0)
+JanelaFluxoSegundos=20
+VolumeMinimoFluxo=300
+DesequilibrioMinimo=0.40
+MovimentoFluxoPontos=15
+EsperaEntreEntradasSegundos=30
+TempoMaximoOperacaoSegundos=0
+SairNaInversaoDoFluxo=true
+; 03 - LOTE E GRADE  (grade desligada: nao aumentar mao contra a posicao)
+Contratos=1.0
+EspacamentoGradePontos=70
+NiveisMaximos=1
+MultiplicadorGrade=1.0
+; 03B - MARTINGALE ENTRE CICLOS (desligado)
+MultiplicadorAposPerda=1.0
+PassosMaximosMartingale=0
+ZerarMartingaleNovoDia=true
+; 03C - GERENCIAMENTO DE LOTE E ORCAMENTO DO DIA
+ModoLote=0
+LoteMaximo=1
+DegrauAntiMartingale=100
+RespeitarOrcamentoDia=true
+MargemEscorregamentoPontos=10
+; 04 - SAIDA (pontos)
+AlvoPontos=300
+StopPontos=120
+BaseStop=1
+TrailingInicioPontos=120
+TrailingDistanciaPontos=100
+ProtecaoNaCorretora=true
+; 05 - HORARIO E LIMITES
+HoraInicio=09:15
+HoraFim=16:30
+HoraZeragem=17:45
+CiclosMaximosDia=0
+PerdaMaximaDia=100.0
+GanhoMaximoDia=0.0
+PerdasSeguidasMaximas=3
+EsperaAposCicloVelas=2
+DesvioMaximoPontos=20
+; 05B - PROTECAO FINANCEIRA E FILTROS
+StopFinanceiroCiclo=0
+LimiteContratosTotal=1
+AtivarProtecaoDia=80
+RecuoMaximoDia=40
+ConfirmarGrade=true
+FiltrarTendencia=false
+PeriodoEMA=50
+SpreadMaximoPontos=10
+; 06 - VISUAL
+ExibirPainel=true
+DesenharNiveis=true
+PainelX=10
+PainelY=25
