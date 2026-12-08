@@ -20,8 +20,10 @@
 //| acertos, posicao, ordem pendente, estado) e botoes Zerar/Pausar. |
 //| v1.11: spread calculado mesmo quando o tick vem sem bid/ask      |
 //| (usa last, spread do simbolo ou da vela); Max_Spread=0 desliga.  |
+//| v1.12: detecta modelagem irreal no testador (aviso no painel e   |
+//| no log) e esconde as setas de operacoes que cobriam o painel.    |
 //+------------------------------------------------------------------+
-#property version   "1.11"
+#property version   "1.12"
 #property description "Recriacao para estudo do HFT TRADE V1: ordens stop perto do preco, renovadas a cada X s, saida no primeiro lucro."
 #include <Trade/Trade.mqh>
 
@@ -68,6 +70,9 @@ int hSAR=INVALID_HANDLE, hBB=INVALID_HANDLE;
 int minIni, minFim, minZer;
 datetime diaAtual=0, ultimoPainel=0;
 bool diaBloqueado=false, pausado=false, visual=false, testador=false, histSujo=true;
+// Deteccao da modelagem do testador: ticks reais do WIN tem centenas de ticks por minuto;
+// "OHLC de 1 minuto" gera so ~4 (a cada ~20 s) e produz lucro irreal com ordens stop.
+long ticksContados=0; long minutoTick=0; int minutosContados=0; int modelagem=0; // 0 = ainda medindo, 1 = ok, -1 = irreal
 string prefixo, estado="Iniciando";
 Estat eDia, eSemana, eMes, eTotal;
 
@@ -284,7 +289,12 @@ void Painel()
    Texto("S6",10,242,"Estado: "+(pausado?"PAUSADO pelo botao":estado),pausado?amar:C'230,210,120',8);
    Botao("ZERAR",10,266,130,"Zerar tudo",C'200,70,70',clrWhite);
    Botao("PAUSAR",150,266,130,pausado?"Retomar":"Pausar",pausado?C'80,170,90':C'90,100,120',clrWhite);
-   Texto("S7",10,294,"Teste so vale com ticks reais",rot,7);
+   if(testador && modelagem<0)
+      Texto("S7",10,294,StringFormat("MODELAGEM IRREAL (%.1f ticks/min): use ticks reais",(double)ticksContados/MathMax(1,minutosContados)),verm,7);
+   else if(testador && modelagem>0)
+      Texto("S7",10,294,StringFormat("Modelagem ok (%.0f ticks/min)",(double)ticksContados/MathMax(1,minutosContados)),verde,7);
+   else
+      Texto("S7",10,294,"Teste so vale com ticks reais",rot,7);
    ChartRedraw(0);
 }
 
@@ -323,6 +333,8 @@ int OnInit()
       Print("HFT_Recriado: confira a Modelagem. Com 'OHLC de 1 minuto' o resultado e irreal; use 'Cada tick baseado em ticks reais'.");
    if(visual)
    {
+      ChartSetInteger(0,CHART_FOREGROUND,false);           // painel por cima das velas
+      ChartSetInteger(0,CHART_SHOW_TRADE_HISTORY,false);   // setas das operacoes nao cobrem o painel
       if(!testador) EventSetTimer(1);   // fora do testador o painel atualiza a cada segundo
       estado="Aguardando";
       Painel();
@@ -357,8 +369,24 @@ void OnChartEvent(const int id,const long &l,const double &d,const string &s)
 }
 
 //+------------------------------------------------------------------+
+void MedirModelagem()
+{
+   if(!testador || modelagem!=0) return;
+   ticksContados++;
+   long m=(long)TimeCurrent()/60;
+   if(m!=minutoTick) { minutoTick=m; minutosContados++; }
+   if(minutosContados<120) return;                       // mede nas primeiras 2 horas de pregao
+   double media=(double)ticksContados/minutosContados;
+   modelagem=(media<10?-1:1);
+   if(modelagem<0)
+      PrintFormat("HFT_Recriado: ATENCAO - so %.1f ticks por minuto. Isso e 'OHLC de 1 minuto' ou 'Preco de abertura': as ordens stop sao preenchidas em precos que o mercado pulou e o lucro do teste e IRREAL. Use 'Cada tick baseado em ticks reais'.",media);
+   else
+      PrintFormat("HFT_Recriado: modelagem com %.0f ticks por minuto (ticks reais).",media);
+}
+
 void OnTick()
 {
+   MedirModelagem();
    if(visual && testador && TimeCurrent()!=ultimoPainel) { ultimoPainel=TimeCurrent(); Painel(); }
    if(!testador && AccountInfoInteger(ACCOUNT_TRADE_MODE)==ACCOUNT_TRADE_MODE_REAL && !PermitirEmContaReal) { estado="Bloqueado em conta real"; return; }
    datetime hoje=InicioDia(TimeCurrent());
