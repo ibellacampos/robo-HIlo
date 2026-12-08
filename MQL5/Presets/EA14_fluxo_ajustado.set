@@ -1,0 +1,78 @@
+; EA14 v2.32 - FLUXO AJUSTADO para o WINZ26 ao vivo (3 contratos)
+; Corrige o dia 08/12: stop 30 -> 50 pts, alvo 40 -> 100 pts, filtros de fluxo mais exigentes, entra so apos 09:30
+; Dia: para ao perder R$ 200, ao ganhar R$ 800 ou apos 3 perdas seguidas; trava lucro apos R$ 300 (devolve no max. R$ 120)
+; Por operacao: stop 50 pts = ~R$ 30 (+escorregamento) | alvo 100 pts = ~R$ 60 | trailing a partir de +60 pts
+; 01 - GERAL
+NumeroMagico=15
+PermitirNoTestador=true
+PermitirEmDemo=true
+PermitirEmContaReal=false
+TempoGrafico=1
+PermitirCompras=true
+PermitirVendas=true
+; 02 - SINAL: PRECO REATIVO
+ModoSinal=4
+JanelaVelas=10
+MovimentoMinimoPontos=250
+CorpoMinimoReacao=0.5
+VelasMaximasDesdeExtremo=2
+; 02B - ROMPIMENTO DA ABERTURA / VWAP (so usados com ModoSinal 2 ou 3)
+HoraFimFaixa=09:30
+FaixaMinimaPontos=150
+FaixaMaximaPontos=1500
+EntradasPorLadoDia=1
+ToqueVwapPontos=30
+; 02C - FLUXO (so usado com ModoSinal 4; TempoMaximo vale para todos os modos -> 0)
+JanelaFluxoSegundos=20
+VolumeMinimoFluxo=300
+DesequilibrioMinimo=0.40
+MovimentoFluxoPontos=15
+EsperaEntreEntradasSegundos=60
+TempoMaximoOperacaoSegundos=180
+SairNaInversaoDoFluxo=true
+; 03 - LOTE E GRADE  (grade desligada: nao aumentar mao contra a posicao)
+Contratos=3.0
+EspacamentoGradePontos=70
+NiveisMaximos=1
+MultiplicadorGrade=1.0
+; 03B - MARTINGALE ENTRE CICLOS (desligado)
+MultiplicadorAposPerda=1.0
+PassosMaximosMartingale=0
+ZerarMartingaleNovoDia=true
+; 03C - GERENCIAMENTO DE LOTE E ORCAMENTO DO DIA
+ModoLote=0
+LoteMaximo=3
+DegrauAntiMartingale=100
+RespeitarOrcamentoDia=true
+MargemEscorregamentoPontos=10
+; 04 - SAIDA (pontos)
+AlvoPontos=100
+StopPontos=50
+BaseStop=1
+TrailingInicioPontos=60
+TrailingDistanciaPontos=40
+ProtecaoNaCorretora=true
+; 05 - HORARIO E LIMITES
+HoraInicio=09:30
+HoraFim=16:30
+HoraZeragem=17:45
+CiclosMaximosDia=0
+PerdaMaximaDia=200.0
+GanhoMaximoDia=800.0
+PerdasSeguidasMaximas=3
+EsperaAposCicloVelas=0
+DesvioMaximoPontos=20
+; 05B - PROTECAO FINANCEIRA E FILTROS
+StopFinanceiroCiclo=0
+LimiteContratosTotal=3
+AtivarProtecaoDia=300
+RecuoMaximoDia=120
+ConfirmarGrade=true
+FiltrarTendencia=false
+PeriodoEMA=200
+SpreadMaximoPontos=10
+; 06 - VISUAL
+ExibirPainel=true
+DesenharNiveis=true
+PainelX=10
+PainelY=25
