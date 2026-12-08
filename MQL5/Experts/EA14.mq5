@@ -25,8 +25,11 @@
 //| v2.31: sinal de reacao/continuacao so entra se o fundo/topo da   |
 //| janela estiver nas ultimas VelasMaximasDesdeExtremo velas (evita |
 //| entrar atrasado, quando o preco ja reagiu muito antes).          |
+//| v2.32: fluxo funciona sem as flags de agressao (estima o lado    |
+//| por last x bid/ask ou pela regra do tick), aceita tick so com    |
+//| 'last' (spread/preco) e mostra o fluxo no estado do painel.      |
 //+------------------------------------------------------------------+
-#property version   "2.31"
+#property version   "2.32"
 #property description "EA14: reacao de preco com grade/martingale, saida pelo preco medio e protecoes diarias."
 #include <Trade/Trade.mqh>
 
@@ -510,27 +513,57 @@ int SinalVwap()
 }
 
 // Agressao dos ultimos JanelaFluxoSegundos: TICK_FLAG_BUY = comprador agrediu, TICK_FLAG_SELL = vendedor.
+// Lado da agressao de um negocio: 1 comprador, -1 vendedor, 0 indefinido.
+// Usa as flags da bolsa; sem flags (comum no testador e em alguns historicos) usa
+// last x bid/ask e, por ultimo, a regra do tick (subiu = compra, caiu = venda).
+int LadoAgressao(const MqlTick &k, const double lastAnterior, const int ladoAnterior)
+{
+   if((k.flags&TICK_FLAG_BUY)!=0 && (k.flags&TICK_FLAG_SELL)==0) return 1;
+   if((k.flags&TICK_FLAG_SELL)!=0 && (k.flags&TICK_FLAG_BUY)==0) return -1;
+   if(k.last>0 && k.ask>0 && k.bid>0 && k.ask>k.bid)
+   {
+      if(k.last>=k.ask) return 1;
+      if(k.last<=k.bid) return -1;
+   }
+   if(lastAnterior>0 && k.last>lastAnterior) return 1;
+   if(lastAnterior>0 && k.last<lastAnterior) return -1;
+   return ladoAnterior;
+}
+
+int fluxoTicks=0, fluxoComFlag=0; bool avisoFluxo=false;
 bool LerFluxo()
 {
    MqlTick ult; if(!SymbolInfoTick(_Symbol,ult)) return false;
    long agora=ult.time_msc>0?ult.time_msc:(long)TimeCurrent()*1000;
-   if(agora/1000==ultimoSegundoFluxo) return true;      // recalcula no maximo 1x por segundo
+   if(agora/1000==ultimoSegundoFluxo) return (fluxoVol>0);   // recalcula no maximo 1x por segundo
    ultimoSegundoFluxo=agora/1000;
    MqlTick tk[];
    int n=CopyTicksRange(_Symbol,tk,COPY_TICKS_TRADE,(ulong)(agora-JanelaFluxoSegundos*1000),(ulong)agora);
-   fluxoDeseq=0; fluxoVol=0; fluxoMov=0;
-   if(n<2) return false;
-   double c=0, v=0;
+   if(n<=0) n=CopyTicksRange(_Symbol,tk,COPY_TICKS_ALL,(ulong)(agora-JanelaFluxoSegundos*1000),(ulong)agora);
+   fluxoDeseq=0; fluxoVol=0; fluxoMov=0; fluxoTicks=(n>0?n:0); fluxoComFlag=0;
+   if(n<2)
+   {
+      if(testador && !avisoFluxo && TimeCurrent()-diaAtual>2*3600)
+      { avisoFluxo=true; Print("EA14 FLUXO: o testador nao entrega negocios (ticks). Use a modelagem 'Cada tick baseado em ticks reais'."); }
+      return false;
+   }
+   double c=0, v=0, lastAnt=0; int ladoAnt=0, primeiro=-1, ultimo=-1;
    for(int i=0;i<n;i++)
    {
+      if(tk[i].last<=0) continue;
+      if(primeiro<0) primeiro=i;
+      ultimo=i;
       double vol=(tk[i].volume_real>0?tk[i].volume_real:(double)tk[i].volume);
-      if((tk[i].flags&TICK_FLAG_BUY)!=0)  c+=vol;
-      if((tk[i].flags&TICK_FLAG_SELL)!=0) v+=vol;
+      if(vol<=0) vol=1;
+      if((tk[i].flags&(TICK_FLAG_BUY|TICK_FLAG_SELL))!=0) fluxoComFlag++;
+      int l=LadoAgressao(tk[i],lastAnt,ladoAnt);
+      if(l>0) c+=vol; else if(l<0) v+=vol;
+      lastAnt=tk[i].last; ladoAnt=l;
    }
    fluxoVol=c+v;
-   if(fluxoVol<=0) return false;
+   if(fluxoVol<=0 || primeiro<0) return false;
    fluxoDeseq=(c-v)/fluxoVol;
-   fluxoMov=(tk[n-1].last-tk[0].last)/_Point;
+   fluxoMov=(tk[ultimo].last-tk[primeiro].last)/_Point;
    return true;
 }
 
@@ -600,6 +633,7 @@ bool SpreadOk(string &txt)
 {
    if(SpreadMaximoPontos<=0) return true;
    MqlTick t; if(!SymbolInfoTick(_Symbol,t)) return false;
+   if(t.ask<=0 || t.bid<=0) return true;                 // tick so com "last": sem como medir
    double sp=(t.ask-t.bid)/_Point;
    if(sp>SpreadMaximoPontos) { txt=StringFormat("Spread alto (%.0f pts)",sp); return false; }
    return true;
@@ -625,6 +659,7 @@ bool Abrir(const int lado, const double v, const string comentario)
 {
    MqlTick t; if(!SymbolInfoTick(_Symbol,t)) return false;
    double preco=(lado>0?t.ask:t.bid), margem=0;
+   if(preco<=0) preco=(t.last>0?t.last:SymbolInfoDouble(_Symbol,SYMBOL_LAST));
    if(!OrderCalcMargin(lado>0?ORDER_TYPE_BUY:ORDER_TYPE_SELL,_Symbol,v,preco,margem) || margem>AccountInfoDouble(ACCOUNT_MARGIN_FREE)) { estado="Margem insuficiente"; return false; }
    bool ok=(lado>0?negociador.Buy(v,_Symbol,0,0,0,comentario):negociador.Sell(v,_Symbol,0,0,0,comentario));
    uint rc=negociador.ResultRetcode();
@@ -984,7 +1019,14 @@ void OnTick()
    string sp="";
    if(!SpreadOk(sp)) { estado=sp; return; }
    int s=Sinal();
-   if(s==0) { estado="Aguardando reacao do preco"; return; }
+   if(s==0)
+   {
+      if(ModoSinal==SINAL_FLUXO)
+         estado=StringFormat("Fluxo: %.0f contr., deseq %+.2f, %+.0f pts (%d negocios%s)",fluxoVol,fluxoDeseq,fluxoMov,fluxoTicks,
+                             fluxoTicks>0 && fluxoComFlag==0?", sem flag: lado estimado":"");
+      else estado="Aguardando reacao do preco";
+      return;
+   }
    if((s>0 && !PermitirCompras) || (s<0 && !PermitirVendas)) return;
    if(!TendenciaOk(s)) { estado="Sinal contra a EMA"; return; }
    for(int i=PositionsTotal()-1;i>=0;i--) { ulong tk=PositionGetTicket(i); if(tk>0 && PositionSelectByTicket(tk) && PositionGetString(POSITION_SYMBOL)==_Symbol) { estado="Outra posicao no ativo"; return; } }
